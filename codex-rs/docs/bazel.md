@@ -48,8 +48,9 @@ version-aligned archive and binding paths through both `RUSTY_V8_ARCHIVE` and
 
 - Darwin, GNU Linux, and Windows use the upstream `denoland/rusty_v8` prebuilt
   archives for the exact crate version.
-- Musl expects a published OpenAI release zip for the exact same crate version.
-  For local testing before that release exists, `third_party/v8` also honors
+- Musl expects raw assets from the OpenAI release tag
+  `rusty-v8-v<crate_version>`. For local testing before that release exists,
+  `third_party/v8` also honors
   `CODEX_RUSTY_V8_X86_64_UNKNOWN_LINUX_MUSL_ZIP` and
   `CODEX_RUSTY_V8_AARCH64_UNKNOWN_LINUX_MUSL_ZIP` as Bazel action env overrides.
 

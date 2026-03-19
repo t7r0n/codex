@@ -1,52 +1,35 @@
-load("//third_party/v8:prebuilt_artifacts.bzl", "extract_zip_member", "musl_zip_asset")
+load("//third_party/v8:prebuilt_artifacts.bzl", "musl_release_asset")
 
 package(default_visibility = ["//visibility:public"])
 
-MUSL_RELEASE_TAG = "v8-v146.4.0"
-MUSL_RELEASE_ASSET_PREFIX = "v8-canary-146.4.0"
+MUSL_RELEASE_TAG = "rusty-v8-v146.4.0"
 
-musl_zip_asset(
-    name = "rusty_v8_146_4_0_x86_64_unknown_linux_musl_zip",
-    asset_prefix = MUSL_RELEASE_ASSET_PREFIX,
-    release_tag = MUSL_RELEASE_TAG,
-    target = "x86_64-unknown-linux-musl",
-    override_env = "CODEX_RUSTY_V8_X86_64_UNKNOWN_LINUX_MUSL_ZIP",
-)
-
-extract_zip_member(
+musl_release_asset(
     name = "v8_146_4_0_x86_64_unknown_linux_musl",
-    src = ":rusty_v8_146_4_0_x86_64_unknown_linux_musl_zip",
-    out = "librusty_v8_release_x86_64-unknown-linux-musl.a.gz",
-    member = "librusty_v8_release_x86_64-unknown-linux-musl.a.gz",
-)
-
-extract_zip_member(
-    name = "src_binding_release_x86_64_unknown_linux_musl",
-    src = ":rusty_v8_146_4_0_x86_64_unknown_linux_musl_zip",
-    out = "src_binding_release_x86_64-unknown-linux-musl.rs",
-    member = "src_binding_release_x86_64-unknown-linux-musl.rs",
-)
-
-musl_zip_asset(
-    name = "rusty_v8_146_4_0_aarch64_unknown_linux_musl_zip",
-    asset_prefix = MUSL_RELEASE_ASSET_PREFIX,
+    asset_name = "librusty_v8_release_x86_64-unknown-linux-musl.a.gz",
     release_tag = MUSL_RELEASE_TAG,
-    target = "aarch64-unknown-linux-musl",
-    override_env = "CODEX_RUSTY_V8_AARCH64_UNKNOWN_LINUX_MUSL_ZIP",
+    override_zip_env = "CODEX_RUSTY_V8_X86_64_UNKNOWN_LINUX_MUSL_ZIP",
 )
 
-extract_zip_member(
+musl_release_asset(
+    name = "src_binding_release_x86_64_unknown_linux_musl",
+    asset_name = "src_binding_release_x86_64-unknown-linux-musl.rs",
+    release_tag = MUSL_RELEASE_TAG,
+    override_zip_env = "CODEX_RUSTY_V8_X86_64_UNKNOWN_LINUX_MUSL_ZIP",
+)
+
+musl_release_asset(
     name = "v8_146_4_0_aarch64_unknown_linux_musl",
-    src = ":rusty_v8_146_4_0_aarch64_unknown_linux_musl_zip",
-    out = "librusty_v8_release_aarch64-unknown-linux-musl.a.gz",
-    member = "librusty_v8_release_aarch64-unknown-linux-musl.a.gz",
+    asset_name = "librusty_v8_release_aarch64-unknown-linux-musl.a.gz",
+    release_tag = MUSL_RELEASE_TAG,
+    override_zip_env = "CODEX_RUSTY_V8_AARCH64_UNKNOWN_LINUX_MUSL_ZIP",
 )
 
-extract_zip_member(
+musl_release_asset(
     name = "src_binding_release_aarch64_unknown_linux_musl",
-    src = ":rusty_v8_146_4_0_aarch64_unknown_linux_musl_zip",
-    out = "src_binding_release_aarch64-unknown-linux-musl.rs",
-    member = "src_binding_release_aarch64-unknown-linux-musl.rs",
+    asset_name = "src_binding_release_aarch64-unknown-linux-musl.rs",
+    release_tag = MUSL_RELEASE_TAG,
+    override_zip_env = "CODEX_RUSTY_V8_AARCH64_UNKNOWN_LINUX_MUSL_ZIP",
 )
 
 alias(
