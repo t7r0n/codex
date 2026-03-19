@@ -103,7 +103,6 @@ struct GuardianReviewSessionReuseKey {
     model_context_window: Option<i64>,
     model_auto_compact_token_limit: Option<i64>,
     model_reasoning_effort: Option<ReasoningEffortConfig>,
-    model_reasoning_summary: Option<ReasoningSummaryConfig>,
     permissions: Permissions,
     developer_instructions: Option<String>,
     base_instructions: Option<String>,
@@ -130,7 +129,6 @@ impl GuardianReviewSessionReuseKey {
             model_context_window: spawn_config.model_context_window,
             model_auto_compact_token_limit: spawn_config.model_auto_compact_token_limit,
             model_reasoning_effort: spawn_config.model_reasoning_effort,
-            model_reasoning_summary: spawn_config.model_reasoning_summary,
             permissions: spawn_config.permissions.clone(),
             developer_instructions: spawn_config.developer_instructions.clone(),
             base_instructions: spawn_config.base_instructions.clone(),
@@ -908,6 +906,29 @@ mod tests {
             cached_reuse_key,
             GuardianReviewSessionReuseKey::from_spawn_config(&cached_spawn_config)
         );
+    }
+
+    #[test]
+    fn guardian_review_session_reasoning_summary_does_not_invalidate_cached_session() {
+        let parent_config = crate::config::test_config();
+        let cached_spawn_config =
+            build_guardian_review_session_config(&parent_config, None, "active-model", None)
+                .expect("cached guardian config");
+        let cached_reuse_key =
+            GuardianReviewSessionReuseKey::from_spawn_config(&cached_spawn_config);
+
+        let mut changed_parent_config = parent_config;
+        changed_parent_config.model_reasoning_summary = Some(ReasoningSummaryConfig::Detailed);
+        let next_spawn_config = build_guardian_review_session_config(
+            &changed_parent_config,
+            None,
+            "active-model",
+            None,
+        )
+        .expect("next guardian config");
+        let next_reuse_key = GuardianReviewSessionReuseKey::from_spawn_config(&next_spawn_config);
+
+        assert_eq!(cached_reuse_key, next_reuse_key);
     }
 
     #[tokio::test(flavor = "current_thread")]
