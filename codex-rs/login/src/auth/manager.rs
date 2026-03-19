@@ -54,17 +54,6 @@ impl From<AuthMode> for TelemetryAuthMode {
     }
 }
 
-impl From<crate::AuthMode> for TelemetryAuthMode {
-    fn from(mode: crate::AuthMode) -> Self {
-        match mode {
-            crate::AuthMode::ApiKey => TelemetryAuthMode::ApiKey,
-            crate::AuthMode::Chatgpt | crate::AuthMode::ChatgptAuthTokens => {
-                TelemetryAuthMode::Chatgpt
-            }
-        }
-    }
-}
-
 /// Authentication mechanism used by the current user.
 #[derive(Debug, Clone)]
 pub enum CodexAuth {
