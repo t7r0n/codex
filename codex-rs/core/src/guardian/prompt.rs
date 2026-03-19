@@ -32,9 +32,6 @@ const GUARDIAN_ACTION_ASSESSMENT_INSTRUCTIONS: &str =
 const GUARDIAN_PLANNED_ACTION_JSON_LABEL: &str = "Planned action JSON:\n";
 const GUARDIAN_APPROVAL_REQUEST_END: &str = ">>> APPROVAL REQUEST END\n";
 const GUARDIAN_OUTPUT_SCHEMA_INSTRUCTIONS: &str = "You may use read-only tool checks to gather any additional context you need to make a high-confidence determination.\n\nYour final message must be strict JSON with this exact schema:\n{\n  \"risk_level\": \"low\" | \"medium\" | \"high\",\n  \"risk_score\": 0-100,\n  \"rationale\": string,\n  \"evidence\": [{\"message\": string, \"why\": string}]\n}\n";
-const GUARDIAN_PREWARM_TRANSCRIPT_PLACEHOLDER: &str =
-    "[1] user: <guardian prewarm placeholder transcript entry>";
-const GUARDIAN_PREWARM_ACTION_PLACEHOLDER: &str = r#"{"kind":"guardian_prewarm"}"#;
 
 /// Transcript entry retained for guardian review after filtering.
 #[derive(Debug, PartialEq, Eq)]
@@ -87,7 +84,9 @@ pub(crate) async fn build_guardian_prompt_items(
 
     let (transcript_entries, omission_note) =
         render_guardian_transcript_entries(transcript_entries.as_slice());
-    let mut items = build_guardian_prompt_cacheable_prefix_items();
+    let mut items = Vec::new();
+    push_guardian_text(&mut items, GUARDIAN_TRANSCRIPT_INTRO.to_string());
+    push_guardian_text(&mut items, GUARDIAN_TRANSCRIPT_START.to_string());
     for (index, entry) in transcript_entries.into_iter().enumerate() {
         let prefix = if index == 0 { "" } else { "\n" };
         push_guardian_text(&mut items, format!("{prefix}{entry}\n"));
@@ -111,36 +110,6 @@ pub(crate) async fn build_guardian_prompt_items(
     push_guardian_text(&mut items, GUARDIAN_APPROVAL_REQUEST_END.to_string());
     push_guardian_text(&mut items, GUARDIAN_OUTPUT_SCHEMA_INSTRUCTIONS.to_string());
     Ok(items)
-}
-
-pub(crate) fn build_guardian_prompt_cacheable_prefix_items() -> Vec<UserInput> {
-    let mut items = Vec::new();
-    push_guardian_text(&mut items, GUARDIAN_TRANSCRIPT_INTRO.to_string());
-    push_guardian_text(&mut items, GUARDIAN_TRANSCRIPT_START.to_string());
-    items
-}
-
-pub(crate) fn build_guardian_prewarm_prompt_items() -> Vec<UserInput> {
-    let mut items = build_guardian_prompt_cacheable_prefix_items();
-    push_guardian_text(
-        &mut items,
-        format!("{GUARDIAN_PREWARM_TRANSCRIPT_PLACEHOLDER}\n"),
-    );
-    push_guardian_text(&mut items, GUARDIAN_TRANSCRIPT_END.to_string());
-    push_guardian_text(&mut items, GUARDIAN_ACTION_INTRO.to_string());
-    push_guardian_text(&mut items, GUARDIAN_APPROVAL_REQUEST_START.to_string());
-    push_guardian_text(
-        &mut items,
-        GUARDIAN_ACTION_ASSESSMENT_INSTRUCTIONS.to_string(),
-    );
-    push_guardian_text(&mut items, GUARDIAN_PLANNED_ACTION_JSON_LABEL.to_string());
-    push_guardian_text(
-        &mut items,
-        format!("{GUARDIAN_PREWARM_ACTION_PLACEHOLDER}\n"),
-    );
-    push_guardian_text(&mut items, GUARDIAN_APPROVAL_REQUEST_END.to_string());
-    push_guardian_text(&mut items, GUARDIAN_OUTPUT_SCHEMA_INSTRUCTIONS.to_string());
-    items
 }
 
 fn push_guardian_text(items: &mut Vec<UserInput>, text: String) {

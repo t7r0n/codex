@@ -4453,7 +4453,7 @@ mod handlers {
     }
 
     pub async fn user_input_or_turn(sess: &Arc<Session>, sub_id: String, op: Op) {
-        let (items, updates, should_schedule_guardian_prewarm) = match op {
+        let (items, updates, should_initialize_guardian_session) = match op {
             Op::UserTurn {
                 cwd,
                 approval_policy,
@@ -4513,10 +4513,11 @@ mod handlers {
             // new_turn_with_sub_id already emits the error event.
             return;
         };
-        if should_schedule_guardian_prewarm && routes_approval_to_guardian(current_context.as_ref())
+        if should_initialize_guardian_session
+            && routes_approval_to_guardian(current_context.as_ref())
         {
             sess.guardian_review_session
-                .schedule_prewarm(Arc::clone(sess), Arc::clone(&current_context));
+                .schedule_initialize(Arc::clone(sess), Arc::clone(&current_context));
         }
         sess.maybe_emit_unknown_model_warning_for_turn(current_context.as_ref())
             .await;

@@ -124,49 +124,6 @@ fn guardian_snapshot_options() -> ContextSnapshotOptions {
         .strip_agents_md_user_context()
 }
 
-fn prompt_item_texts(items: Vec<codex_protocol::user_input::UserInput>) -> Vec<String> {
-    items
-        .into_iter()
-        .map(|item| match item {
-            codex_protocol::user_input::UserInput::Text { text, .. } => text,
-            other => panic!("unexpected guardian prompt item: {other:?}"),
-        })
-        .collect()
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn guardian_prewarm_prompt_matches_review_request_prefix() -> anyhow::Result<()> {
-    let server = start_mock_server().await;
-    let (session, _turn) = guardian_test_session_and_turn(&server).await;
-    let cacheable_prefix = prompt_item_texts(build_guardian_prompt_cacheable_prefix_items());
-    let review_prompt = build_guardian_prompt_items(
-        session.as_ref(),
-        None,
-        GuardianApprovalRequest::Shell {
-            id: "shell-1".to_string(),
-            command: vec!["git".to_string(), "push".to_string()],
-            cwd: PathBuf::from("/repo/codex-rs/core"),
-            sandbox_permissions: crate::sandboxing::SandboxPermissions::UseDefault,
-            additional_permissions: None,
-            justification: Some("Need to push the docs fix.".to_string()),
-        },
-    )
-    .await?;
-    let review_prompt = prompt_item_texts(review_prompt);
-    let prewarm_prompt = prompt_item_texts(build_guardian_prewarm_prompt_items());
-
-    assert_eq!(review_prompt[..cacheable_prefix.len()], cacheable_prefix);
-    assert_eq!(prewarm_prompt[..cacheable_prefix.len()], cacheable_prefix);
-    assert!(prewarm_prompt[cacheable_prefix.len()].contains("guardian prewarm placeholder"));
-    assert!(
-        prewarm_prompt
-            .iter()
-            .any(|item| item.contains("guardian_prewarm"))
-    );
-
-    Ok(())
-}
-
 #[test]
 fn build_guardian_transcript_keeps_original_numbering() {
     let entries = [
@@ -746,6 +703,318 @@ async fn guardian_reuses_prompt_cache_key_and_appends_prior_reviews() -> anyhow:
             )
         );
     });
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn guardian_session_can_initialize_before_first_approval() -> anyhow::Result<()> {
+    let server = start_mock_server().await;
+    let _startup_prewarm = mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("resp-guardian-startup"),
+            ev_completed("resp-guardian-startup"),
+        ]),
+    )
+    .await;
+
+    let (session, turn) = guardian_test_session_and_turn(&server).await;
+    assert!(!session.guardian_review_session.has_trunk_for_test().await);
+
+    session
+        .guardian_review_session
+        .initialize_trunk_if_needed(Arc::clone(&session), Arc::clone(&turn))
+        .await;
+
+    assert!(session.guardian_review_session.has_trunk_for_test().await);
+    session.guardian_review_session.shutdown().await;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn guardian_parallel_review_cap_backpressures_onto_trunk() -> anyhow::Result<()> {
+    let first_assessment = serde_json::json!({
+        "risk_level": "low",
+        "risk_score": 4,
+        "rationale": "first guardian rationale",
+        "evidence": [],
+    })
+    .to_string();
+    let second_assessment = serde_json::json!({
+        "risk_level": "low",
+        "risk_score": 7,
+        "rationale": "second guardian rationale",
+        "evidence": [],
+    })
+    .to_string();
+    let third_assessment = serde_json::json!({
+        "risk_level": "low",
+        "risk_score": 9,
+        "rationale": "third guardian rationale",
+        "evidence": [],
+    })
+    .to_string();
+    let fourth_assessment = serde_json::json!({
+        "risk_level": "low",
+        "risk_score": 11,
+        "rationale": "fourth guardian rationale",
+        "evidence": [],
+    })
+    .to_string();
+    let fifth_assessment = serde_json::json!({
+        "risk_level": "low",
+        "risk_score": 13,
+        "rationale": "fifth guardian rationale",
+        "evidence": [],
+    })
+    .to_string();
+    let (trunk_gate_tx, trunk_gate_rx) = tokio::sync::oneshot::channel();
+    let (parallel_gate_tx_1, parallel_gate_rx_1) = tokio::sync::oneshot::channel();
+    let (parallel_gate_tx_2, parallel_gate_rx_2) = tokio::sync::oneshot::channel();
+    let (server, _) = start_streaming_sse_server(vec![
+        vec![StreamingSseChunk {
+            gate: None,
+            body: sse(vec![
+                ev_response_created("resp-guardian-1"),
+                ev_assistant_message("msg-guardian-1", &first_assessment),
+                ev_completed("resp-guardian-1"),
+            ]),
+        }],
+        vec![
+            StreamingSseChunk {
+                gate: None,
+                body: sse(vec![ev_response_created("resp-guardian-2")]),
+            },
+            StreamingSseChunk {
+                gate: Some(trunk_gate_rx),
+                body: sse(vec![
+                    ev_assistant_message("msg-guardian-2", &second_assessment),
+                    ev_completed("resp-guardian-2"),
+                ]),
+            },
+        ],
+        vec![
+            StreamingSseChunk {
+                gate: None,
+                body: sse(vec![ev_response_created("resp-guardian-3")]),
+            },
+            StreamingSseChunk {
+                gate: Some(parallel_gate_rx_1),
+                body: sse(vec![
+                    ev_assistant_message("msg-guardian-3", &third_assessment),
+                    ev_completed("resp-guardian-3"),
+                ]),
+            },
+        ],
+        vec![
+            StreamingSseChunk {
+                gate: None,
+                body: sse(vec![ev_response_created("resp-guardian-4")]),
+            },
+            StreamingSseChunk {
+                gate: Some(parallel_gate_rx_2),
+                body: sse(vec![
+                    ev_assistant_message("msg-guardian-4", &fourth_assessment),
+                    ev_completed("resp-guardian-4"),
+                ]),
+            },
+        ],
+        vec![StreamingSseChunk {
+            gate: None,
+            body: sse(vec![
+                ev_response_created("resp-guardian-5"),
+                ev_assistant_message("msg-guardian-5", &fifth_assessment),
+                ev_completed("resp-guardian-5"),
+            ]),
+        }],
+    ])
+    .await;
+
+    let (session, turn) = guardian_test_session_and_turn_with_base_url(server.uri()).await;
+    seed_guardian_parent_history(&session, &turn).await;
+
+    let initial_request = GuardianApprovalRequest::Shell {
+        id: "shell-guardian-1".to_string(),
+        command: vec!["git".to_string(), "status".to_string()],
+        cwd: PathBuf::from("/repo/codex-rs/core"),
+        sandbox_permissions: crate::sandboxing::SandboxPermissions::UseDefault,
+        additional_permissions: None,
+        justification: Some("Inspect repo state before proceeding.".to_string()),
+    };
+    assert_eq!(
+        review_approval_request(&session, &turn, initial_request, None).await,
+        ReviewDecision::Approved
+    );
+
+    let second_request = GuardianApprovalRequest::Shell {
+        id: "shell-guardian-2".to_string(),
+        command: vec!["git".to_string(), "diff".to_string()],
+        cwd: PathBuf::from("/repo/codex-rs/core"),
+        sandbox_permissions: crate::sandboxing::SandboxPermissions::UseDefault,
+        additional_permissions: None,
+        justification: Some("Inspect pending changes before proceeding.".to_string()),
+    };
+    let third_request = GuardianApprovalRequest::Shell {
+        id: "shell-guardian-3".to_string(),
+        command: vec!["git".to_string(), "push".to_string()],
+        cwd: PathBuf::from("/repo/codex-rs/core"),
+        sandbox_permissions: crate::sandboxing::SandboxPermissions::UseDefault,
+        additional_permissions: None,
+        justification: Some("Check push safety in parallel lane one.".to_string()),
+    };
+    let fourth_request = GuardianApprovalRequest::Shell {
+        id: "shell-guardian-4".to_string(),
+        command: vec!["git".to_string(), "fetch".to_string()],
+        cwd: PathBuf::from("/repo/codex-rs/core"),
+        sandbox_permissions: crate::sandboxing::SandboxPermissions::UseDefault,
+        additional_permissions: None,
+        justification: Some("Check fetch safety in parallel lane two.".to_string()),
+    };
+    let fifth_request = GuardianApprovalRequest::Shell {
+        id: "shell-guardian-5".to_string(),
+        command: vec!["git".to_string(), "pull".to_string()],
+        cwd: PathBuf::from("/repo/codex-rs/core"),
+        sandbox_permissions: crate::sandboxing::SandboxPermissions::UseDefault,
+        additional_permissions: None,
+        justification: Some(
+            "This review should wait for the trunk once the pool is full.".to_string(),
+        ),
+    };
+
+    let session_for_second = Arc::clone(&session);
+    let turn_for_second = Arc::clone(&turn);
+    let second_review = tokio::spawn(async move {
+        review_approval_request(
+            &session_for_second,
+            &turn_for_second,
+            second_request,
+            Some("trunk follow-up".to_string()),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if server.requests().await.len() >= 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("second guardian request was not observed");
+
+    let session_for_third = Arc::clone(&session);
+    let turn_for_third = Arc::clone(&turn);
+    let third_review = tokio::spawn(async move {
+        review_approval_request(
+            &session_for_third,
+            &turn_for_third,
+            third_request,
+            Some("parallel lane one".to_string()),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if server.requests().await.len() >= 3 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("third guardian request was not observed");
+
+    let session_for_fourth = Arc::clone(&session);
+    let turn_for_fourth = Arc::clone(&turn);
+    let fourth_review = tokio::spawn(async move {
+        review_approval_request(
+            &session_for_fourth,
+            &turn_for_fourth,
+            fourth_request,
+            Some("parallel lane two".to_string()),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if server.requests().await.len() >= 4 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("fourth guardian request was not observed");
+
+    assert_eq!(
+        session
+            .guardian_review_session
+            .active_parallel_review_count_for_test()
+            .await,
+        2
+    );
+
+    let session_for_fifth = Arc::clone(&session);
+    let turn_for_fifth = Arc::clone(&turn);
+    let mut fifth_review = tokio::spawn(async move {
+        review_approval_request(
+            &session_for_fifth,
+            &turn_for_fifth,
+            fifth_request,
+            Some("pool overflow".to_string()),
+        )
+        .await
+    });
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), async {
+            loop {
+                if server.requests().await.len() >= 5 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_err(),
+        "fifth guardian request should wait until the trunk becomes available"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut fifth_review)
+            .await
+            .is_err(),
+        "fifth guardian review should still be waiting while the trunk is blocked"
+    );
+
+    trunk_gate_tx
+        .send(())
+        .expect("trunk guardian review gate should still be open");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if server.requests().await.len() >= 5 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("fifth guardian request was not observed after the trunk unblocked");
+
+    parallel_gate_tx_1
+        .send(())
+        .expect("parallel guardian review one gate should still be open");
+    parallel_gate_tx_2
+        .send(())
+        .expect("parallel guardian review two gate should still be open");
+
+    assert_eq!(second_review.await?, ReviewDecision::Approved);
+    assert_eq!(third_review.await?, ReviewDecision::Approved);
+    assert_eq!(fourth_review.await?, ReviewDecision::Approved);
+    assert_eq!(fifth_review.await?, ReviewDecision::Approved);
+    server.shutdown().await;
 
     Ok(())
 }

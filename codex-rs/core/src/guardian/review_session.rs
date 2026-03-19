@@ -1,17 +1,12 @@
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::anyhow;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary as ReasoningSummaryConfig;
-use codex_protocol::models::ResponseInputItem;
-use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
@@ -28,8 +23,6 @@ use tracing::warn;
 use crate::codex::Codex;
 use crate::codex::Session;
 use crate::codex::TurnContext;
-use crate::codex::build_prompt;
-use crate::codex::built_tools;
 use crate::codex_delegate::run_codex_thread_interactive;
 use crate::config::Config;
 use crate::config::Constrained;
@@ -44,12 +37,10 @@ use crate::rollout::recorder::RolloutRecorder;
 
 use super::GUARDIAN_REVIEW_TIMEOUT;
 use super::GUARDIAN_REVIEWER_NAME;
-use super::prompt::build_guardian_prewarm_prompt_items;
-use super::prompt::guardian_output_schema;
 use super::prompt::guardian_policy_prompt;
 
 const GUARDIAN_INTERRUPT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-const GUARDIAN_PROMPT_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const GUARDIAN_ACTIVE_PARALLEL_REVIEW_CAP: usize = 2;
 
 #[derive(Debug)]
 pub(crate) enum GuardianReviewSessionOutcome {
@@ -71,12 +62,6 @@ pub(crate) struct GuardianReviewSessionParams {
     pub(crate) external_cancel: Option<CancellationToken>,
 }
 
-pub(crate) struct GuardianResolvedReviewConfig {
-    pub(crate) spawn_config: Config,
-    pub(crate) model: String,
-    pub(crate) reasoning_effort: Option<ReasoningEffortConfig>,
-}
-
 #[derive(Clone, Default)]
 pub(crate) struct GuardianReviewSessionManager {
     state: Arc<Mutex<GuardianReviewSessionState>>,
@@ -85,7 +70,7 @@ pub(crate) struct GuardianReviewSessionManager {
 #[derive(Default)]
 struct GuardianReviewSessionState {
     trunk: Option<Arc<GuardianReviewSession>>,
-    ephemeral_reviews: Vec<Arc<GuardianReviewSession>>,
+    active_parallel_reviews: Vec<Arc<GuardianReviewSession>>,
 }
 
 struct GuardianReviewSession {
@@ -94,13 +79,17 @@ struct GuardianReviewSession {
     reuse_key: GuardianReviewSessionReuseKey,
     review_lock: Mutex<()>,
     last_committed_rollout_items: Mutex<Option<Vec<RolloutItem>>>,
-    prompt_prewarm_in_flight: AtomicBool,
-    last_guardian_request_at: Mutex<Option<tokio::time::Instant>>,
 }
 
-struct EphemeralReviewCleanup {
+struct ParallelReviewCleanup {
     state: Arc<Mutex<GuardianReviewSessionState>>,
     review_session: Option<Arc<GuardianReviewSession>>,
+}
+
+pub(super) struct GuardianResolvedReviewConfig {
+    pub(super) spawn_config: Config,
+    pub(super) model: String,
+    pub(super) reasoning_effort: Option<ReasoningEffortConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -161,16 +150,6 @@ impl GuardianReviewSessionReuseKey {
     }
 }
 
-fn guardian_request_keeps_prompt_cache_warm(
-    last_guardian_request_at: Option<tokio::time::Instant>,
-    now: tokio::time::Instant,
-) -> bool {
-    last_guardian_request_at.is_some_and(|last_request_at| {
-        now.checked_duration_since(last_request_at)
-            .is_some_and(|age| age < GUARDIAN_PROMPT_CACHE_TTL)
-    })
-}
-
 impl GuardianReviewSession {
     async fn shutdown(&self) {
         self.cancel_token.cancel();
@@ -204,25 +183,9 @@ impl GuardianReviewSession {
             }
         }
     }
-
-    fn try_start_prompt_prewarm(&self) -> bool {
-        self.prompt_prewarm_in_flight
-            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-    }
-
-    async fn record_guardian_request(&self, request_at: tokio::time::Instant) {
-        let mut last_guardian_request_at = self.last_guardian_request_at.lock().await;
-        if last_guardian_request_at
-            .as_ref()
-            .is_none_or(|last_request_at| request_at > *last_request_at)
-        {
-            *last_guardian_request_at = Some(request_at);
-        }
-    }
 }
 
-impl EphemeralReviewCleanup {
+impl ParallelReviewCleanup {
     fn new(
         state: Arc<Mutex<GuardianReviewSessionState>>,
         review_session: Arc<GuardianReviewSession>,
@@ -238,7 +201,7 @@ impl EphemeralReviewCleanup {
     }
 }
 
-impl Drop for EphemeralReviewCleanup {
+impl Drop for ParallelReviewCleanup {
     fn drop(&mut self) {
         let Some(review_session) = self.review_session.take() else {
             return;
@@ -248,10 +211,10 @@ impl Drop for EphemeralReviewCleanup {
             let review_session = {
                 let mut state = state.lock().await;
                 state
-                    .ephemeral_reviews
+                    .active_parallel_reviews
                     .iter()
                     .position(|active_review| Arc::ptr_eq(active_review, &review_session))
-                    .map(|index| state.ephemeral_reviews.swap_remove(index))
+                    .map(|index| state.active_parallel_reviews.swap_remove(index))
             };
             if let Some(review_session) = review_session {
                 review_session.shutdown().await;
@@ -261,18 +224,102 @@ impl Drop for EphemeralReviewCleanup {
 }
 
 impl GuardianReviewSessionManager {
+    pub(crate) fn schedule_initialize(
+        &self,
+        parent_session: Arc<Session>,
+        parent_turn: Arc<TurnContext>,
+    ) {
+        let manager = self.clone();
+        drop(tokio::spawn(async move {
+            manager
+                .initialize_trunk_if_needed(parent_session, parent_turn)
+                .await;
+        }));
+    }
+
+    pub(crate) async fn initialize_trunk_if_needed(
+        &self,
+        parent_session: Arc<Session>,
+        parent_turn: Arc<TurnContext>,
+    ) {
+        let resolved =
+            match resolve_guardian_review_config(parent_session.as_ref(), parent_turn.as_ref())
+                .await
+            {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    warn!("failed to resolve guardian review config: {err}");
+                    return;
+                }
+            };
+        let next_reuse_key =
+            GuardianReviewSessionReuseKey::from_spawn_config(&resolved.spawn_config);
+        let params = GuardianReviewSessionParams {
+            parent_session,
+            parent_turn: Arc::clone(&parent_turn),
+            spawn_config: resolved.spawn_config,
+            prompt_items: Vec::new(),
+            schema: Value::Null,
+            model: resolved.model,
+            reasoning_effort: resolved.reasoning_effort,
+            reasoning_summary: parent_turn.reasoning_summary,
+            personality: parent_turn.personality,
+            external_cancel: None,
+        };
+        let mut stale_trunk_to_shutdown = None;
+        let trunk_candidate = {
+            let mut state = self.state.lock().await;
+            if let Some(trunk) = state.trunk.as_ref()
+                && trunk.reuse_key != next_reuse_key
+                && trunk.review_lock.try_lock().is_ok()
+            {
+                stale_trunk_to_shutdown = state.trunk.take();
+            }
+
+            if state.trunk.is_none() {
+                let spawn_cancel_token = CancellationToken::new();
+                let review_session = match spawn_guardian_review_session(
+                    &params,
+                    params.spawn_config.clone(),
+                    next_reuse_key.clone(),
+                    spawn_cancel_token,
+                    /*initial_history*/ None,
+                )
+                .await
+                {
+                    Ok(review_session) => Arc::new(review_session),
+                    Err(err) => {
+                        warn!("failed to eagerly initialize guardian review session: {err}");
+                        return;
+                    }
+                };
+                state.trunk = Some(Arc::clone(&review_session));
+            }
+
+            state.trunk.as_ref().cloned()
+        };
+
+        if let Some(review_session) = stale_trunk_to_shutdown {
+            review_session.shutdown_in_background();
+        }
+
+        if trunk_candidate.is_none() {
+            warn!("guardian review session was not available after eager initialization");
+        }
+    }
+
     pub(crate) async fn shutdown(&self) {
-        let (review_session, ephemeral_reviews) = {
+        let (review_session, active_parallel_reviews) = {
             let mut state = self.state.lock().await;
             (
                 state.trunk.take(),
-                std::mem::take(&mut state.ephemeral_reviews),
+                std::mem::take(&mut state.active_parallel_reviews),
             )
         };
         if let Some(review_session) = review_session {
             review_session.shutdown().await;
         }
-        for review_session in ephemeral_reviews {
+        for review_session in active_parallel_reviews {
             review_session.shutdown().await;
         }
     }
@@ -283,178 +330,146 @@ impl GuardianReviewSessionManager {
     ) -> GuardianReviewSessionOutcome {
         let deadline = tokio::time::Instant::now() + GUARDIAN_REVIEW_TIMEOUT;
         let next_reuse_key = GuardianReviewSessionReuseKey::from_spawn_config(&params.spawn_config);
-        let mut stale_trunk_to_shutdown = None;
-        let trunk_candidate = match run_before_review_deadline(
-            deadline,
-            params.external_cancel.as_ref(),
-            self.state.lock(),
-        )
-        .await
-        {
-            Ok(mut state) => {
-                if let Some(trunk) = state.trunk.as_ref()
-                    && trunk.reuse_key != next_reuse_key
-                    && trunk.review_lock.try_lock().is_ok()
-                {
-                    stale_trunk_to_shutdown = state.trunk.take();
+        loop {
+            let mut stale_trunk_to_shutdown = None;
+            let trunk_candidate = match run_before_review_deadline(
+                deadline,
+                params.external_cancel.as_ref(),
+                self.state.lock(),
+            )
+            .await
+            {
+                Ok(mut state) => {
+                    if let Some(trunk) = state.trunk.as_ref()
+                        && trunk.reuse_key != next_reuse_key
+                        && trunk.review_lock.try_lock().is_ok()
+                    {
+                        stale_trunk_to_shutdown = state.trunk.take();
+                    }
+
+                    if state.trunk.is_none() {
+                        let spawn_cancel_token = CancellationToken::new();
+                        let review_session = match run_before_review_deadline_with_cancel(
+                            deadline,
+                            params.external_cancel.as_ref(),
+                            &spawn_cancel_token,
+                            Box::pin(spawn_guardian_review_session(
+                                &params,
+                                params.spawn_config.clone(),
+                                next_reuse_key.clone(),
+                                spawn_cancel_token.clone(),
+                                /*initial_history*/ None,
+                            )),
+                        )
+                        .await
+                        {
+                            Ok(Ok(review_session)) => Arc::new(review_session),
+                            Ok(Err(err)) => {
+                                return GuardianReviewSessionOutcome::Completed(Err(err));
+                            }
+                            Err(outcome) => return outcome,
+                        };
+                        state.trunk = Some(Arc::clone(&review_session));
+                    }
+
+                    state.trunk.as_ref().cloned()
+                }
+                Err(outcome) => return outcome,
+            };
+
+            if let Some(review_session) = stale_trunk_to_shutdown {
+                review_session.shutdown_in_background();
+            }
+
+            let Some(trunk) = trunk_candidate else {
+                return GuardianReviewSessionOutcome::Completed(Err(anyhow!(
+                    "guardian review session was not available after spawn"
+                )));
+            };
+
+            if trunk.reuse_key != next_reuse_key {
+                if self.active_parallel_review_count().await < GUARDIAN_ACTIVE_PARALLEL_REVIEW_CAP {
+                    return self
+                        .run_parallel_review(
+                            params,
+                            next_reuse_key.clone(),
+                            deadline,
+                            /*initial_history*/ None,
+                        )
+                        .await;
                 }
 
-                if state.trunk.is_none() {
-                    let spawn_cancel_token = CancellationToken::new();
-                    let review_session = match run_before_review_deadline_with_cancel(
+                let trunk_guard = match run_before_review_deadline(
+                    deadline,
+                    params.external_cancel.as_ref(),
+                    trunk.review_lock.lock(),
+                )
+                .await
+                {
+                    Ok(trunk_guard) => trunk_guard,
+                    Err(outcome) => return outcome,
+                };
+                drop(trunk_guard);
+                continue;
+            }
+
+            let trunk_guard = match trunk.review_lock.try_lock() {
+                Ok(trunk_guard) => trunk_guard,
+                Err(_) => {
+                    if self.active_parallel_review_count().await
+                        < GUARDIAN_ACTIVE_PARALLEL_REVIEW_CAP
+                    {
+                        let initial_history = trunk.fork_initial_history().await;
+                        return self
+                            .run_parallel_review(
+                                params,
+                                next_reuse_key.clone(),
+                                deadline,
+                                initial_history,
+                            )
+                            .await;
+                    }
+
+                    match run_before_review_deadline(
                         deadline,
                         params.external_cancel.as_ref(),
-                        &spawn_cancel_token,
-                        Box::pin(spawn_guardian_review_session(
-                            &params,
-                            params.spawn_config.clone(),
-                            next_reuse_key.clone(),
-                            spawn_cancel_token.clone(),
-                            /*initial_history*/ None,
-                        )),
+                        trunk.review_lock.lock(),
                     )
                     .await
                     {
-                        Ok(Ok(review_session)) => Arc::new(review_session),
-                        Ok(Err(err)) => {
-                            return GuardianReviewSessionOutcome::Completed(Err(err));
-                        }
+                        Ok(trunk_guard) => trunk_guard,
                         Err(outcome) => return outcome,
-                    };
-                    state.trunk = Some(Arc::clone(&review_session));
-                }
-
-                state.trunk.as_ref().cloned()
-            }
-            Err(outcome) => return outcome,
-        };
-
-        if let Some(review_session) = stale_trunk_to_shutdown {
-            review_session.shutdown_in_background();
-        }
-
-        let Some(trunk) = trunk_candidate else {
-            return GuardianReviewSessionOutcome::Completed(Err(anyhow!(
-                "guardian review session was not available after spawn"
-            )));
-        };
-
-        if trunk.reuse_key != next_reuse_key {
-            return self
-                .run_ephemeral_review(
-                    params,
-                    next_reuse_key,
-                    deadline,
-                    /*initial_history*/ None,
-                )
-                .await;
-        }
-
-        let trunk_guard = match trunk.review_lock.try_lock() {
-            Ok(trunk_guard) => trunk_guard,
-            Err(_) => {
-                let initial_history = trunk.fork_initial_history().await;
-                return self
-                    .run_ephemeral_review(params, next_reuse_key, deadline, initial_history)
-                    .await;
-            }
-        };
-
-        let (outcome, keep_review_session) =
-            run_review_on_session(trunk.as_ref(), &params, deadline).await;
-        if keep_review_session && matches!(outcome, GuardianReviewSessionOutcome::Completed(_)) {
-            trunk.refresh_last_committed_rollout_items().await;
-        }
-        drop(trunk_guard);
-
-        if keep_review_session {
-            outcome
-        } else {
-            if let Some(review_session) = self.remove_trunk_if_current(&trunk).await {
-                review_session.shutdown_in_background();
-            }
-            outcome
-        }
-    }
-
-    pub(crate) fn schedule_prewarm(
-        &self,
-        parent_session: Arc<Session>,
-        parent_turn: Arc<TurnContext>,
-    ) {
-        let manager = self.clone();
-        drop(tokio::spawn(async move {
-            manager.prewarm(parent_session, parent_turn).await;
-        }));
-    }
-
-    async fn prewarm(self, parent_session: Arc<Session>, parent_turn: Arc<TurnContext>) {
-        let resolved =
-            match resolve_guardian_review_config(parent_session.as_ref(), parent_turn.as_ref())
-                .await
-            {
-                Ok(resolved) => resolved,
-                Err(err) => {
-                    warn!("failed to resolve guardian prewarm config: {err}");
-                    return;
+                    }
                 }
             };
-        let reuse_key = GuardianReviewSessionReuseKey::from_spawn_config(&resolved.spawn_config);
-        let params = GuardianReviewSessionParams {
-            parent_session,
-            parent_turn: Arc::clone(&parent_turn),
-            spawn_config: resolved.spawn_config,
-            prompt_items: Vec::new(),
-            schema: guardian_output_schema(),
-            model: resolved.model.clone(),
-            reasoning_effort: resolved.reasoning_effort,
-            reasoning_summary: parent_turn.reasoning_summary,
-            personality: parent_turn.personality,
-            external_cancel: None,
-        };
-        let trunk = match self.ensure_trunk_session(&params, reuse_key).await {
-            Ok(Some(trunk)) => trunk,
-            Ok(None) => return,
-            Err(err) => {
-                warn!("failed to prepare guardian prewarm trunk: {err}");
-                return;
+
+            let (outcome, keep_review_session) =
+                run_review_on_session(trunk.as_ref(), &params, deadline).await;
+            if keep_review_session && matches!(outcome, GuardianReviewSessionOutcome::Completed(_))
+            {
+                trunk.refresh_last_committed_rollout_items().await;
             }
-        };
+            drop(trunk_guard);
 
-        let trunk_guard = match trunk.review_lock.try_lock() {
-            Ok(trunk_guard) => trunk_guard,
-            Err(_) => return,
-        };
-        if guardian_request_keeps_prompt_cache_warm(
-            *trunk.last_guardian_request_at.lock().await,
-            tokio::time::Instant::now(),
-        ) {
-            return;
+            return if keep_review_session {
+                outcome
+            } else {
+                if let Some(review_session) = self.remove_trunk_if_current(&trunk).await {
+                    review_session.shutdown_in_background();
+                }
+                outcome
+            };
         }
-        if !trunk.try_start_prompt_prewarm() {
-            return;
-        }
+    }
 
-        let request_at = tokio::time::Instant::now();
-        let prewarm_result = prewarm_guardian_review_prompt(
-            trunk.as_ref(),
-            resolved.model.as_str(),
-            resolved.reasoning_effort,
-            parent_turn.reasoning_summary,
-            parent_turn.personality,
-        )
-        .await;
-        if prewarm_result.is_ok() {
-            trunk.record_guardian_request(request_at).await;
-        }
-        drop(trunk_guard);
-        trunk
-            .prompt_prewarm_in_flight
-            .store(false, Ordering::Relaxed);
+    #[cfg(test)]
+    pub(crate) async fn has_trunk_for_test(&self) -> bool {
+        self.state.lock().await.trunk.is_some()
+    }
 
-        if let Err(err) = prewarm_result {
-            warn!("guardian prompt prewarm failed: {err}");
-        }
+    #[cfg(test)]
+    pub(crate) async fn active_parallel_review_count_for_test(&self) -> usize {
+        self.state.lock().await.active_parallel_reviews.len()
     }
 
     #[cfg(test)]
@@ -468,8 +483,6 @@ impl GuardianReviewSessionManager {
             cancel_token: CancellationToken::new(),
             review_lock: Mutex::new(()),
             last_committed_rollout_items: Mutex::new(None),
-            prompt_prewarm_in_flight: AtomicBool::new(false),
-            last_guardian_request_at: Mutex::new(None),
         }));
     }
 
@@ -481,80 +494,14 @@ impl GuardianReviewSessionManager {
         self.state
             .lock()
             .await
-            .ephemeral_reviews
+            .active_parallel_reviews
             .push(Arc::new(GuardianReviewSession {
                 reuse_key,
                 codex,
                 cancel_token: CancellationToken::new(),
                 review_lock: Mutex::new(()),
                 last_committed_rollout_items: Mutex::new(None),
-                prompt_prewarm_in_flight: AtomicBool::new(false),
-                last_guardian_request_at: Mutex::new(None),
             }));
-    }
-
-    async fn ensure_trunk_session(
-        &self,
-        params: &GuardianReviewSessionParams,
-        reuse_key: GuardianReviewSessionReuseKey,
-    ) -> anyhow::Result<Option<Arc<GuardianReviewSession>>> {
-        let (existing_trunk, should_spawn, stale_trunk_to_shutdown) = {
-            let mut state = self.state.lock().await;
-            let stale_trunk_to_shutdown = if let Some(trunk) = state.trunk.as_ref()
-                && trunk.reuse_key != reuse_key
-                && trunk.review_lock.try_lock().is_ok()
-            {
-                state.trunk.take()
-            } else {
-                None
-            };
-            let existing_trunk = state.trunk.as_ref().cloned();
-            let should_spawn = existing_trunk.is_none();
-            (existing_trunk, should_spawn, stale_trunk_to_shutdown)
-        };
-
-        if let Some(review_session) = stale_trunk_to_shutdown {
-            review_session.shutdown_in_background();
-        }
-
-        if let Some(trunk) = existing_trunk {
-            return if trunk.reuse_key == reuse_key {
-                Ok(Some(trunk))
-            } else {
-                Ok(None)
-            };
-        }
-
-        if !should_spawn {
-            return Ok(None);
-        }
-
-        let spawn_cancel_token = CancellationToken::new();
-        let spawned_trunk = Arc::new(
-            spawn_guardian_review_session(
-                params,
-                params.spawn_config.clone(),
-                reuse_key.clone(),
-                spawn_cancel_token.clone(),
-                /*initial_history*/ None,
-            )
-            .await?,
-        );
-        let trunk = {
-            let mut state = self.state.lock().await;
-            match state.trunk.as_ref() {
-                Some(existing) => Arc::clone(existing),
-                None => {
-                    state.trunk = Some(Arc::clone(&spawned_trunk));
-                    Arc::clone(&spawned_trunk)
-                }
-            }
-        };
-        if !Arc::ptr_eq(&trunk, &spawned_trunk) {
-            spawned_trunk.shutdown_in_background();
-        }
-
-        Ok(Some(trunk))
     }
 
     async fn remove_trunk_if_current(
@@ -573,27 +520,11 @@ impl GuardianReviewSessionManager {
         }
     }
 
-    async fn register_active_ephemeral(&self, review_session: Arc<GuardianReviewSession>) {
-        self.state
-            .lock()
-            .await
-            .ephemeral_reviews
-            .push(review_session);
+    async fn active_parallel_review_count(&self) -> usize {
+        self.state.lock().await.active_parallel_reviews.len()
     }
 
-    async fn take_active_ephemeral(
-        &self,
-        review_session: &Arc<GuardianReviewSession>,
-    ) -> Option<Arc<GuardianReviewSession>> {
-        let mut state = self.state.lock().await;
-        let ephemeral_review_index = state
-            .ephemeral_reviews
-            .iter()
-            .position(|active_review| Arc::ptr_eq(active_review, review_session))?;
-        Some(state.ephemeral_reviews.swap_remove(ephemeral_review_index))
-    }
-
-    async fn run_ephemeral_review(
+    async fn run_parallel_review(
         &self,
         params: GuardianReviewSessionParams,
         reuse_key: GuardianReviewSessionReuseKey,
@@ -621,13 +552,24 @@ impl GuardianReviewSessionManager {
             Ok(Err(err)) => return GuardianReviewSessionOutcome::Completed(Err(err)),
             Err(outcome) => return outcome,
         };
-        self.register_active_ephemeral(Arc::clone(&review_session))
-            .await;
+        self.state
+            .lock()
+            .await
+            .active_parallel_reviews
+            .push(Arc::clone(&review_session));
         let mut cleanup =
-            EphemeralReviewCleanup::new(Arc::clone(&self.state), Arc::clone(&review_session));
+            ParallelReviewCleanup::new(Arc::clone(&self.state), Arc::clone(&review_session));
 
         let (outcome, _) = run_review_on_session(review_session.as_ref(), &params, deadline).await;
-        if let Some(review_session) = self.take_active_ephemeral(&review_session).await {
+        let review_session = {
+            let mut state = self.state.lock().await;
+            let parallel_review_index = state
+                .active_parallel_reviews
+                .iter()
+                .position(|active_review| Arc::ptr_eq(active_review, &review_session));
+            parallel_review_index.map(|index| state.active_parallel_reviews.swap_remove(index))
+        };
+        if let Some(review_session) = review_session {
             cleanup.disarm();
             review_session.shutdown_in_background();
         }
@@ -660,8 +602,6 @@ async fn spawn_guardian_review_session(
         reuse_key,
         review_lock: Mutex::new(()),
         last_committed_rollout_items: Mutex::new(None),
-        prompt_prewarm_in_flight: AtomicBool::new(false),
-        last_guardian_request_at: Mutex::new(None),
     })
 }
 
@@ -712,9 +652,6 @@ async fn run_review_on_session(
             false,
         );
     }
-    review_session
-        .record_guardian_request(tokio::time::Instant::now())
-        .await;
 
     wait_for_guardian_review(review_session, deadline, params.external_cancel.as_ref()).await
 }
@@ -777,66 +714,6 @@ pub(super) async fn resolve_guardian_review_config(
         model: guardian_model,
         reasoning_effort: guardian_reasoning_effort,
     })
-}
-
-async fn prewarm_guardian_review_prompt(
-    review_session: &GuardianReviewSession,
-    model: &str,
-    reasoning_effort: Option<ReasoningEffortConfig>,
-    reasoning_summary: ReasoningSummaryConfig,
-    personality: Option<Personality>,
-) -> anyhow::Result<()> {
-    let cancellation_token = review_session.cancel_token.child_token();
-    let prompt_input = response_items_for_user_input(build_guardian_prewarm_prompt_items());
-    let prewarm_turn_context = review_session
-        .codex
-        .session
-        .new_default_turn_with_sub_id("guardian-prewarm".to_string())
-        .await;
-    let router = built_tools(
-        review_session.codex.session.as_ref(),
-        prewarm_turn_context.as_ref(),
-        &prompt_input,
-        &HashSet::new(),
-        /*skills_outcome*/ None,
-        &cancellation_token,
-    )
-    .await?;
-    let mut prompt = build_prompt(
-        prompt_input,
-        router.as_ref(),
-        prewarm_turn_context.as_ref(),
-        review_session.codex.session.get_base_instructions().await,
-    );
-    prompt.personality = personality;
-    prompt.output_schema = Some(guardian_output_schema());
-    let turn_metadata_header = prewarm_turn_context
-        .turn_metadata_state
-        .current_header_value();
-    let mut client_session = review_session
-        .codex
-        .session
-        .services
-        .model_client
-        .new_session();
-    client_session
-        .prewarm_websocket(
-            &prompt,
-            &prewarm_turn_context.model_info,
-            &prewarm_turn_context.session_telemetry,
-            reasoning_effort,
-            reasoning_summary,
-            prewarm_turn_context.config.service_tier,
-            turn_metadata_header.as_deref(),
-        )
-        .await?;
-    tracing::debug!(guardian_model = model, "completed guardian prompt prewarm");
-    Ok(())
-}
-
-fn response_items_for_user_input(items: Vec<UserInput>) -> Vec<ResponseItem> {
-    let input_for_turn: ResponseInputItem = ResponseInputItem::from(items);
-    vec![input_for_turn.into()]
 }
 
 async fn load_rollout_items_for_fork(
@@ -1036,21 +913,6 @@ mod tests {
             cached_reuse_key,
             GuardianReviewSessionReuseKey::from_spawn_config(&cached_spawn_config)
         );
-    }
-
-    #[test]
-    fn guardian_request_within_cache_ttl_keeps_prompt_cache_warm() {
-        let now = tokio::time::Instant::now();
-
-        assert!(guardian_request_keeps_prompt_cache_warm(
-            Some(now - Duration::from_secs(60)),
-            now,
-        ));
-        assert!(!guardian_request_keeps_prompt_cache_warm(
-            Some(now - GUARDIAN_PROMPT_CACHE_TTL),
-            now,
-        ));
-        assert!(!guardian_request_keeps_prompt_cache_warm(None, now));
     }
 
     #[tokio::test(flavor = "current_thread")]
