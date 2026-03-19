@@ -40,7 +40,7 @@ use super::GUARDIAN_REVIEWER_NAME;
 use super::prompt::guardian_policy_prompt;
 
 const GUARDIAN_INTERRUPT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-const GUARDIAN_ACTIVE_PARALLEL_REVIEW_CAP: usize = 2;
+pub(crate) const GUARDIAN_ACTIVE_FORK_CAP: usize = 10;
 
 #[derive(Debug)]
 pub(crate) enum GuardianReviewSessionOutcome {
@@ -70,7 +70,7 @@ pub(crate) struct GuardianReviewSessionManager {
 #[derive(Default)]
 struct GuardianReviewSessionState {
     trunk: Option<Arc<GuardianReviewSession>>,
-    active_parallel_reviews: Vec<Arc<GuardianReviewSession>>,
+    active_forks: Vec<Arc<GuardianReviewSession>>,
 }
 
 struct GuardianReviewSession {
@@ -81,7 +81,7 @@ struct GuardianReviewSession {
     last_committed_rollout_items: Mutex<Option<Vec<RolloutItem>>>,
 }
 
-struct ParallelReviewCleanup {
+struct ForkReviewCleanup {
     state: Arc<Mutex<GuardianReviewSessionState>>,
     review_session: Option<Arc<GuardianReviewSession>>,
 }
@@ -185,7 +185,7 @@ impl GuardianReviewSession {
     }
 }
 
-impl ParallelReviewCleanup {
+impl ForkReviewCleanup {
     fn new(
         state: Arc<Mutex<GuardianReviewSessionState>>,
         review_session: Arc<GuardianReviewSession>,
@@ -201,7 +201,7 @@ impl ParallelReviewCleanup {
     }
 }
 
-impl Drop for ParallelReviewCleanup {
+impl Drop for ForkReviewCleanup {
     fn drop(&mut self) {
         let Some(review_session) = self.review_session.take() else {
             return;
@@ -211,10 +211,10 @@ impl Drop for ParallelReviewCleanup {
             let review_session = {
                 let mut state = state.lock().await;
                 state
-                    .active_parallel_reviews
+                    .active_forks
                     .iter()
                     .position(|active_review| Arc::ptr_eq(active_review, &review_session))
-                    .map(|index| state.active_parallel_reviews.swap_remove(index))
+                    .map(|index| state.active_forks.swap_remove(index))
             };
             if let Some(review_session) = review_session {
                 review_session.shutdown().await;
@@ -309,17 +309,14 @@ impl GuardianReviewSessionManager {
     }
 
     pub(crate) async fn shutdown(&self) {
-        let (review_session, active_parallel_reviews) = {
+        let (review_session, active_forks) = {
             let mut state = self.state.lock().await;
-            (
-                state.trunk.take(),
-                std::mem::take(&mut state.active_parallel_reviews),
-            )
+            (state.trunk.take(), std::mem::take(&mut state.active_forks))
         };
         if let Some(review_session) = review_session {
             review_session.shutdown().await;
         }
-        for review_session in active_parallel_reviews {
+        for review_session in active_forks {
             review_session.shutdown().await;
         }
     }
@@ -388,9 +385,9 @@ impl GuardianReviewSessionManager {
             };
 
             if trunk.reuse_key != next_reuse_key {
-                if self.active_parallel_review_count().await < GUARDIAN_ACTIVE_PARALLEL_REVIEW_CAP {
+                if self.active_fork_count().await < GUARDIAN_ACTIVE_FORK_CAP {
                     return self
-                        .run_parallel_review(
+                        .run_forked_review(
                             params,
                             next_reuse_key.clone(),
                             deadline,
@@ -416,12 +413,10 @@ impl GuardianReviewSessionManager {
             let trunk_guard = match trunk.review_lock.try_lock() {
                 Ok(trunk_guard) => trunk_guard,
                 Err(_) => {
-                    if self.active_parallel_review_count().await
-                        < GUARDIAN_ACTIVE_PARALLEL_REVIEW_CAP
-                    {
+                    if self.active_fork_count().await < GUARDIAN_ACTIVE_FORK_CAP {
                         let initial_history = trunk.fork_initial_history().await;
                         return self
-                            .run_parallel_review(
+                            .run_forked_review(
                                 params,
                                 next_reuse_key.clone(),
                                 deadline,
@@ -468,8 +463,8 @@ impl GuardianReviewSessionManager {
     }
 
     #[cfg(test)]
-    pub(crate) async fn active_parallel_review_count_for_test(&self) -> usize {
-        self.state.lock().await.active_parallel_reviews.len()
+    pub(crate) async fn active_fork_count_for_test(&self) -> usize {
+        self.state.lock().await.active_forks.len()
     }
 
     #[cfg(test)]
@@ -487,14 +482,14 @@ impl GuardianReviewSessionManager {
     }
 
     #[cfg(test)]
-    pub(crate) async fn register_ephemeral_for_test(&self, codex: Codex) {
+    pub(crate) async fn register_fork_for_test(&self, codex: Codex) {
         let reuse_key = GuardianReviewSessionReuseKey::from_spawn_config(
             codex.session.get_config().await.as_ref(),
         );
         self.state
             .lock()
             .await
-            .active_parallel_reviews
+            .active_forks
             .push(Arc::new(GuardianReviewSession {
                 reuse_key,
                 codex,
@@ -520,11 +515,11 @@ impl GuardianReviewSessionManager {
         }
     }
 
-    async fn active_parallel_review_count(&self) -> usize {
-        self.state.lock().await.active_parallel_reviews.len()
+    async fn active_fork_count(&self) -> usize {
+        self.state.lock().await.active_forks.len()
     }
 
-    async fn run_parallel_review(
+    async fn run_forked_review(
         &self,
         params: GuardianReviewSessionParams,
         reuse_key: GuardianReviewSessionReuseKey,
@@ -555,19 +550,19 @@ impl GuardianReviewSessionManager {
         self.state
             .lock()
             .await
-            .active_parallel_reviews
+            .active_forks
             .push(Arc::clone(&review_session));
         let mut cleanup =
-            ParallelReviewCleanup::new(Arc::clone(&self.state), Arc::clone(&review_session));
+            ForkReviewCleanup::new(Arc::clone(&self.state), Arc::clone(&review_session));
 
         let (outcome, _) = run_review_on_session(review_session.as_ref(), &params, deadline).await;
         let review_session = {
             let mut state = self.state.lock().await;
-            let parallel_review_index = state
-                .active_parallel_reviews
+            let active_fork_index = state
+                .active_forks
                 .iter()
                 .position(|active_review| Arc::ptr_eq(active_review, &review_session));
-            parallel_review_index.map(|index| state.active_parallel_reviews.swap_remove(index))
+            active_fork_index.map(|index| state.active_forks.swap_remove(index))
         };
         if let Some(review_session) = review_session {
             cleanup.disarm();

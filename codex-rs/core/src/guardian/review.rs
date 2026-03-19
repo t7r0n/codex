@@ -250,9 +250,9 @@ pub(crate) async fn review_approval_request_with_cancel(
 /// nonessential agent features disabled. When the cached trunk session is idle,
 /// later approvals append onto that same guardian conversation to preserve a
 /// stable prompt-cache key. If the trunk is already busy, guardian can spawn a
-/// small number of parallel forked review sessions from the last committed
+/// capped number of on-demand forked review sessions from the last committed
 /// trunk rollout so independent approvals do not block each other or mutate
-/// the cached thread. Once that parallel capacity is exhausted, later reviews
+/// the cached thread. Once that fork cap is exhausted, later reviews
 /// backpressure onto the trunk instead of spawning unbounded extra sessions.
 /// The trunk is recreated when the effective review-session config changes, and
 /// any future compaction must continue to preserve the guardian policy as exact
