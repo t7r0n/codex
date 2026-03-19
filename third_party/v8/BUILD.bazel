@@ -1,0 +1,164 @@
+load("//third_party/v8:prebuilt_artifacts.bzl", "extract_zip_member", "musl_zip_asset")
+
+package(default_visibility = ["//visibility:public"])
+
+MUSL_RELEASE_TAG = "v8-v146.4.0"
+MUSL_RELEASE_ASSET_PREFIX = "v8-canary-146.4.0"
+
+musl_zip_asset(
+    name = "rusty_v8_146_4_0_x86_64_unknown_linux_musl_zip",
+    asset_prefix = MUSL_RELEASE_ASSET_PREFIX,
+    release_tag = MUSL_RELEASE_TAG,
+    target = "x86_64-unknown-linux-musl",
+    override_env = "CODEX_RUSTY_V8_X86_64_UNKNOWN_LINUX_MUSL_ZIP",
+)
+
+extract_zip_member(
+    name = "v8_146_4_0_x86_64_unknown_linux_musl",
+    src = ":rusty_v8_146_4_0_x86_64_unknown_linux_musl_zip",
+    out = "librusty_v8_release_x86_64-unknown-linux-musl.a.gz",
+    member = "librusty_v8_release_x86_64-unknown-linux-musl.a.gz",
+)
+
+extract_zip_member(
+    name = "src_binding_release_x86_64_unknown_linux_musl",
+    src = ":rusty_v8_146_4_0_x86_64_unknown_linux_musl_zip",
+    out = "src_binding_release_x86_64-unknown-linux-musl.rs",
+    member = "src_binding_release_x86_64-unknown-linux-musl.rs",
+)
+
+musl_zip_asset(
+    name = "rusty_v8_146_4_0_aarch64_unknown_linux_musl_zip",
+    asset_prefix = MUSL_RELEASE_ASSET_PREFIX,
+    release_tag = MUSL_RELEASE_TAG,
+    target = "aarch64-unknown-linux-musl",
+    override_env = "CODEX_RUSTY_V8_AARCH64_UNKNOWN_LINUX_MUSL_ZIP",
+)
+
+extract_zip_member(
+    name = "v8_146_4_0_aarch64_unknown_linux_musl",
+    src = ":rusty_v8_146_4_0_aarch64_unknown_linux_musl_zip",
+    out = "librusty_v8_release_aarch64-unknown-linux-musl.a.gz",
+    member = "librusty_v8_release_aarch64-unknown-linux-musl.a.gz",
+)
+
+extract_zip_member(
+    name = "src_binding_release_aarch64_unknown_linux_musl",
+    src = ":rusty_v8_146_4_0_aarch64_unknown_linux_musl_zip",
+    out = "src_binding_release_aarch64-unknown-linux-musl.rs",
+    member = "src_binding_release_aarch64-unknown-linux-musl.rs",
+)
+
+alias(
+    name = "v8_146_4_0_x86_64_apple_darwin",
+    actual = "@rusty_v8_146_4_0_x86_64_apple_darwin_archive//file",
+)
+
+alias(
+    name = "v8_146_4_0_aarch64_apple_darwin",
+    actual = "@rusty_v8_146_4_0_aarch64_apple_darwin_archive//file",
+)
+
+alias(
+    name = "v8_146_4_0_x86_64_unknown_linux_gnu",
+    actual = "@rusty_v8_146_4_0_x86_64_unknown_linux_gnu_archive//file",
+)
+
+alias(
+    name = "v8_146_4_0_aarch64_unknown_linux_gnu",
+    actual = "@rusty_v8_146_4_0_aarch64_unknown_linux_gnu_archive//file",
+)
+
+alias(
+    name = "v8_146_4_0_x86_64_pc_windows_msvc",
+    actual = "@rusty_v8_146_4_0_x86_64_pc_windows_msvc_archive//file",
+)
+
+alias(
+    name = "v8_146_4_0_aarch64_pc_windows_msvc",
+    actual = "@rusty_v8_146_4_0_aarch64_pc_windows_msvc_archive//file",
+)
+
+alias(
+    name = "v8_146_4_0_x86_64_pc_windows_gnullvm",
+    actual = ":v8_146_4_0_x86_64_pc_windows_msvc",
+)
+
+alias(
+    name = "v8_146_4_0_aarch64_pc_windows_gnullvm",
+    actual = ":v8_146_4_0_aarch64_pc_windows_msvc",
+)
+
+filegroup(
+    name = "src_binding_release_x86_64_apple_darwin",
+    srcs = ["@v8_crate_146_4_0//:src_binding_release_x86_64_apple_darwin"],
+)
+
+filegroup(
+    name = "src_binding_release_aarch64_apple_darwin",
+    srcs = ["@v8_crate_146_4_0//:src_binding_release_aarch64_apple_darwin"],
+)
+
+filegroup(
+    name = "src_binding_release_x86_64_unknown_linux_gnu",
+    srcs = ["@v8_crate_146_4_0//:src_binding_release_x86_64_unknown_linux_gnu"],
+)
+
+filegroup(
+    name = "src_binding_release_aarch64_unknown_linux_gnu",
+    srcs = ["@v8_crate_146_4_0//:src_binding_release_aarch64_unknown_linux_gnu"],
+)
+
+filegroup(
+    name = "src_binding_release_x86_64_pc_windows_msvc",
+    srcs = ["@v8_crate_146_4_0//:src_binding_release_x86_64_pc_windows_msvc"],
+)
+
+filegroup(
+    name = "src_binding_release_aarch64_pc_windows_msvc",
+    srcs = ["@v8_crate_146_4_0//:src_binding_release_aarch64_pc_windows_msvc"],
+)
+
+alias(
+    name = "src_binding_release_x86_64_pc_windows_gnullvm",
+    actual = ":src_binding_release_x86_64_pc_windows_msvc",
+)
+
+alias(
+    name = "src_binding_release_aarch64_pc_windows_gnullvm",
+    actual = ":src_binding_release_aarch64_pc_windows_msvc",
+)
+
+alias(
+    name = "rusty_v8_archive_for_target",
+    actual = select({
+        "@rules_rs//rs/experimental/platforms/config:aarch64-apple-darwin": ":v8_146_4_0_aarch64_apple_darwin",
+        "@rules_rs//rs/experimental/platforms/config:aarch64-pc-windows-gnullvm": ":v8_146_4_0_aarch64_pc_windows_gnullvm",
+        "@rules_rs//rs/experimental/platforms/config:aarch64-pc-windows-msvc": ":v8_146_4_0_aarch64_pc_windows_msvc",
+        "@rules_rs//rs/experimental/platforms/config:aarch64-unknown-linux-gnu": ":v8_146_4_0_aarch64_unknown_linux_gnu",
+        "@rules_rs//rs/experimental/platforms/config:aarch64-unknown-linux-musl": ":v8_146_4_0_aarch64_unknown_linux_musl",
+        "@rules_rs//rs/experimental/platforms/config:x86_64-apple-darwin": ":v8_146_4_0_x86_64_apple_darwin",
+        "@rules_rs//rs/experimental/platforms/config:x86_64-pc-windows-gnullvm": ":v8_146_4_0_x86_64_pc_windows_gnullvm",
+        "@rules_rs//rs/experimental/platforms/config:x86_64-pc-windows-msvc": ":v8_146_4_0_x86_64_pc_windows_msvc",
+        "@rules_rs//rs/experimental/platforms/config:x86_64-unknown-linux-gnu": ":v8_146_4_0_x86_64_unknown_linux_gnu",
+        "@rules_rs//rs/experimental/platforms/config:x86_64-unknown-linux-musl": ":v8_146_4_0_x86_64_unknown_linux_musl",
+        "//conditions:default": ":v8_146_4_0_x86_64_unknown_linux_gnu",
+    }),
+)
+
+alias(
+    name = "rusty_v8_binding_for_target",
+    actual = select({
+        "@rules_rs//rs/experimental/platforms/config:aarch64-apple-darwin": ":src_binding_release_aarch64_apple_darwin",
+        "@rules_rs//rs/experimental/platforms/config:aarch64-pc-windows-gnullvm": ":src_binding_release_aarch64_pc_windows_gnullvm",
+        "@rules_rs//rs/experimental/platforms/config:aarch64-pc-windows-msvc": ":src_binding_release_aarch64_pc_windows_msvc",
+        "@rules_rs//rs/experimental/platforms/config:aarch64-unknown-linux-gnu": ":src_binding_release_aarch64_unknown_linux_gnu",
+        "@rules_rs//rs/experimental/platforms/config:aarch64-unknown-linux-musl": ":src_binding_release_aarch64_unknown_linux_musl",
+        "@rules_rs//rs/experimental/platforms/config:x86_64-apple-darwin": ":src_binding_release_x86_64_apple_darwin",
+        "@rules_rs//rs/experimental/platforms/config:x86_64-pc-windows-gnullvm": ":src_binding_release_x86_64_pc_windows_gnullvm",
+        "@rules_rs//rs/experimental/platforms/config:x86_64-pc-windows-msvc": ":src_binding_release_x86_64_pc_windows_msvc",
+        "@rules_rs//rs/experimental/platforms/config:x86_64-unknown-linux-gnu": ":src_binding_release_x86_64_unknown_linux_gnu",
+        "@rules_rs//rs/experimental/platforms/config:x86_64-unknown-linux-musl": ":src_binding_release_x86_64_unknown_linux_musl",
+        "//conditions:default": ":src_binding_release_x86_64_unknown_linux_gnu",
+    }),
+)

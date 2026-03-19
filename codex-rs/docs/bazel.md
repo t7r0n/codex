@@ -42,6 +42,20 @@ In some cases, an upstream crate may need a patch or a `crate.annotation` in `..
 to have it build in Bazel's sandbox or make it cross-compilation-friendly. If you see issues,
 feel free to ping zbarsky or mbolin.
 
+One current example is `rusty_v8`: Bazel wires the `v8` crate to explicit,
+version-aligned archive and binding paths through both `RUSTY_V8_ARCHIVE` and
+`RUSTY_V8_SRC_BINDING_PATH`.
+
+- Darwin, GNU Linux, and Windows use the upstream `denoland/rusty_v8` prebuilt
+  archives for the exact crate version.
+- Musl expects a published OpenAI release zip for the exact same crate version.
+  For local testing before that release exists, `third_party/v8` also honors
+  `CODEX_RUSTY_V8_X86_64_UNKNOWN_LINUX_MUSL_ZIP` and
+  `CODEX_RUSTY_V8_AARCH64_UNKNOWN_LINUX_MUSL_ZIP` as Bazel action env overrides.
+
+Keep the archive and binding file aligned to the exact resolved `v8` crate
+version in `codex-rs/Cargo.lock`.
+
 When you add a new crate or binary:
 
 1. Add it to the Cargo workspace as usual.
