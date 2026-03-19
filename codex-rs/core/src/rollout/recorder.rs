@@ -134,7 +134,7 @@ impl RolloutRecorderParams {
 
 const PERSISTED_EXEC_AGGREGATED_OUTPUT_MAX_BYTES: usize = 10_000;
 
-fn sanitize_rollout_item_for_persistence(
+pub(crate) fn sanitize_rollout_item_for_persistence(
     item: RolloutItem,
     mode: EventPersistenceMode,
 ) -> RolloutItem {
@@ -157,6 +157,41 @@ fn sanitize_rollout_item_for_persistence(
         }
         _ => item,
     }
+}
+
+pub(crate) fn format_rollout_timestamp(timestamp: OffsetDateTime) -> std::io::Result<String> {
+    let timestamp_format: &[FormatItem] =
+        format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z");
+    timestamp
+        .to_offset(time::UtcOffset::UTC)
+        .format(timestamp_format)
+        .map_err(|e| IoError::other(format!("failed to format timestamp: {e}")))
+}
+
+pub(crate) fn build_session_meta(
+    config: &Config,
+    session_id: ThreadId,
+    started_at: OffsetDateTime,
+    forked_from_id: Option<ThreadId>,
+    source: &SessionSource,
+    base_instructions: &BaseInstructions,
+    dynamic_tools: &[DynamicToolSpec],
+) -> std::io::Result<SessionMeta> {
+    Ok(SessionMeta {
+        id: session_id,
+        forked_from_id,
+        timestamp: format_rollout_timestamp(started_at)?,
+        cwd: config.cwd.clone(),
+        originator: originator().value,
+        cli_version: env!("CARGO_PKG_VERSION").to_string(),
+        agent_nickname: source.get_nickname(),
+        agent_role: source.get_agent_role(),
+        source: source.clone(),
+        model_provider: Some(config.model_provider_id.clone()),
+        base_instructions: Some(base_instructions.clone()),
+        dynamic_tools: (!dynamic_tools.is_empty()).then_some(dynamic_tools.to_vec()),
+        memory_mode: (!config.memories.generate_memories).then_some("disabled".to_string()),
+    })
 }
 
 impl RolloutRecorder {
@@ -388,34 +423,15 @@ impl RolloutRecorder {
                     let session_id = log_file_info.conversation_id;
                     let started_at = log_file_info.timestamp;
 
-                    let timestamp_format: &[FormatItem] = format_description!(
-                        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
-                    );
-                    let timestamp = started_at
-                        .to_offset(time::UtcOffset::UTC)
-                        .format(timestamp_format)
-                        .map_err(|e| IoError::other(format!("failed to format timestamp: {e}")))?;
-
-                    let session_meta = SessionMeta {
-                        id: session_id,
+                    let session_meta = build_session_meta(
+                        config,
+                        session_id,
+                        started_at,
                         forked_from_id,
-                        timestamp,
-                        cwd: config.cwd.clone(),
-                        originator: originator().value,
-                        cli_version: env!("CARGO_PKG_VERSION").to_string(),
-                        agent_nickname: source.get_nickname(),
-                        agent_role: source.get_agent_role(),
-                        source,
-                        model_provider: Some(config.model_provider_id.clone()),
-                        base_instructions: Some(base_instructions),
-                        dynamic_tools: if dynamic_tools.is_empty() {
-                            None
-                        } else {
-                            Some(dynamic_tools)
-                        },
-                        memory_mode: (!config.memories.generate_memories)
-                            .then_some("disabled".to_string()),
-                    };
+                        &source,
+                        &base_instructions,
+                        &dynamic_tools,
+                    )?;
 
                     (
                         None,
@@ -957,15 +973,8 @@ struct RolloutLineRef<'a> {
 
 impl JsonlWriter {
     async fn write_rollout_item(&mut self, rollout_item: &RolloutItem) -> std::io::Result<()> {
-        let timestamp_format: &[FormatItem] = format_description!(
-            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
-        );
-        let timestamp = OffsetDateTime::now_utc()
-            .format(timestamp_format)
-            .map_err(|e| IoError::other(format!("failed to format timestamp: {e}")))?;
-
         let line = RolloutLineRef {
-            timestamp,
+            timestamp: format_rollout_timestamp(OffsetDateTime::now_utc())?,
             item: rollout_item,
         };
         self.write_line(&line).await

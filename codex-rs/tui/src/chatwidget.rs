@@ -1500,6 +1500,7 @@ impl ChatWidget {
         &mut self,
         category: crate::app_event::FeedbackCategory,
         include_logs: bool,
+        rollout_attachment: Option<codex_core::FeedbackRolloutAttachment>,
     ) {
         if let Some(chatgpt_user_id) = self
             .auth_manager
@@ -1511,7 +1512,7 @@ impl ChatWidget {
         let snapshot = self
             .feedback
             .snapshot_with_sqlite_home(self.thread_id, Some(self.config.sqlite_home.clone()));
-        self.show_feedback_note(category, include_logs, snapshot);
+        self.show_feedback_note(category, include_logs, snapshot, rollout_attachment);
     }
 
     fn show_feedback_note(
@@ -1519,6 +1520,7 @@ impl ChatWidget {
         category: crate::app_event::FeedbackCategory,
         include_logs: bool,
         snapshot: codex_feedback::FeedbackSnapshot,
+        rollout_attachment: Option<codex_core::FeedbackRolloutAttachment>,
     ) {
         let rollout = if include_logs {
             self.current_rollout_path.clone()
@@ -1529,6 +1531,7 @@ impl ChatWidget {
             category,
             snapshot,
             rollout,
+            rollout_attachment,
             self.app_event_tx.clone(),
             include_logs,
             self.feedback_audience,
@@ -1543,7 +1546,11 @@ impl ChatWidget {
         self.request_redraw();
     }
 
-    pub(crate) fn open_feedback_consent(&mut self, category: crate::app_event::FeedbackCategory) {
+    pub(crate) fn open_feedback_consent(
+        &mut self,
+        category: crate::app_event::FeedbackCategory,
+        rollout_attachment_name: Option<String>,
+    ) {
         if let Some(chatgpt_user_id) = self
             .auth_manager
             .auth_cached()
@@ -1556,6 +1563,7 @@ impl ChatWidget {
             self.app_event_tx.clone(),
             category,
             self.current_rollout_path.clone(),
+            rollout_attachment_name,
             snapshot.feedback_diagnostics(),
         );
         self.bottom_pane.show_selection_view(params);

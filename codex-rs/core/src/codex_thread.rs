@@ -9,6 +9,7 @@ use crate::file_watcher::WatchRegistration;
 use crate::protocol::Event;
 use crate::protocol::Op;
 use crate::protocol::Submission;
+use crate::rollout::FeedbackRolloutAttachment;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ServiceTier;
@@ -153,6 +154,16 @@ impl CodexThread {
 
     pub fn state_db(&self) -> Option<StateDbHandle> {
         self.codex.state_db()
+    }
+
+    pub async fn feedback_rollout_attachment(
+        &self,
+    ) -> std::io::Result<Option<FeedbackRolloutAttachment>> {
+        let ephemeral_rollout = self.codex.session.services.ephemeral_rollout.lock().await;
+        ephemeral_rollout
+            .as_ref()
+            .map(crate::rollout::EphemeralRolloutBuffer::feedback_attachment)
+            .transpose()
     }
 
     pub async fn config_snapshot(&self) -> ThreadConfigSnapshot {

@@ -37,7 +37,14 @@ const MAX_FEEDBACK_TAGS: usize = 64;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FeedbackUploadArtifacts {
     pub attachment_paths: Vec<PathBuf>,
+    pub attachments: Vec<FeedbackAttachment>,
     pub logs_override: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedbackAttachment {
+    pub filename: String,
+    pub contents: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -266,9 +273,8 @@ impl FeedbackSnapshot {
         classification: &str,
         reason: Option<&str>,
         include_logs: bool,
-        extra_attachment_paths: &[PathBuf],
+        extra_artifacts: &FeedbackUploadArtifacts,
         session_source: Option<SessionSource>,
-        logs_override: Option<Vec<u8>>,
     ) -> Result<()> {
         use std::collections::BTreeMap;
         use std::str::FromStr;
@@ -354,15 +360,10 @@ impl FeedbackSnapshot {
         } else {
             FeedbackUploadArtifacts::default()
         };
-        let merged_attachment_paths = merge_attachment_paths(
-            extra_attachment_paths,
-            &discovered_upload_artifacts.attachment_paths,
-        );
-        let merged_logs_override = logs_override.or(discovered_upload_artifacts.logs_override);
+        let merged_upload_artifacts =
+            merge_upload_artifacts(extra_artifacts, discovered_upload_artifacts);
 
-        for attachment in
-            self.feedback_attachments(include_logs, &merged_attachment_paths, merged_logs_override)
-        {
+        for attachment in self.feedback_attachments(include_logs, &merged_upload_artifacts) {
             envelope.add_item(EnvelopeItem::Attachment(attachment));
         }
 
@@ -374,8 +375,7 @@ impl FeedbackSnapshot {
     fn feedback_attachments(
         &self,
         include_logs: bool,
-        extra_attachment_paths: &[PathBuf],
-        logs_override: Option<Vec<u8>>,
+        upload_artifacts: &FeedbackUploadArtifacts,
     ) -> Vec<sentry::protocol::Attachment> {
         use sentry::protocol::Attachment;
 
@@ -383,7 +383,10 @@ impl FeedbackSnapshot {
 
         if include_logs {
             attachments.push(Attachment {
-                buffer: logs_override.unwrap_or_else(|| self.bytes.clone()),
+                buffer: upload_artifacts
+                    .logs_override
+                    .clone()
+                    .unwrap_or_else(|| self.bytes.clone()),
                 filename: String::from("codex-logs.log"),
                 content_type: Some("text/plain".to_string()),
                 ty: None,
@@ -399,7 +402,7 @@ impl FeedbackSnapshot {
             });
         }
 
-        for path in extra_attachment_paths {
+        for path in &upload_artifacts.attachment_paths {
             let data = match fs::read(path) {
                 Ok(data) => data,
                 Err(err) => {
@@ -423,29 +426,53 @@ impl FeedbackSnapshot {
             });
         }
 
+        for attachment in &upload_artifacts.attachments {
+            attachments.push(Attachment {
+                buffer: attachment.contents.clone(),
+                filename: attachment.filename.clone(),
+                content_type: Some("text/plain".to_string()),
+                ty: None,
+            });
+        }
+
         attachments
     }
 }
 
-fn merge_attachment_paths(
-    extra_attachment_paths: &[PathBuf],
-    discovered_attachment_paths: &[PathBuf],
-) -> Vec<PathBuf> {
-    let mut merged = Vec::with_capacity(
-        extra_attachment_paths
+fn merge_upload_artifacts(
+    extra_artifacts: &FeedbackUploadArtifacts,
+    discovered_upload_artifacts: FeedbackUploadArtifacts,
+) -> FeedbackUploadArtifacts {
+    let mut merged_attachment_paths = Vec::with_capacity(
+        extra_artifacts
+            .attachment_paths
             .len()
-            .saturating_add(discovered_attachment_paths.len()),
+            .saturating_add(discovered_upload_artifacts.attachment_paths.len()),
     );
     let mut seen_paths = HashSet::<PathBuf>::new();
-    for path in extra_attachment_paths
+    for path in extra_artifacts
+        .attachment_paths
         .iter()
-        .chain(discovered_attachment_paths.iter())
+        .chain(discovered_upload_artifacts.attachment_paths.iter())
     {
         if seen_paths.insert(path.clone()) {
-            merged.push(path.clone());
+            merged_attachment_paths.push(path.clone());
         }
     }
-    merged
+
+    FeedbackUploadArtifacts {
+        attachment_paths: merged_attachment_paths,
+        attachments: extra_artifacts
+            .attachments
+            .iter()
+            .cloned()
+            .chain(discovered_upload_artifacts.attachments)
+            .collect(),
+        logs_override: extra_artifacts
+            .logs_override
+            .clone()
+            .or(discovered_upload_artifacts.logs_override),
+    }
 }
 
 fn discover_feedback_upload_artifacts(
@@ -703,8 +730,11 @@ mod tests {
 
         let attachments_with_diagnostics = snapshot_with_diagnostics.feedback_attachments(
             true,
-            std::slice::from_ref(&extra_path),
-            Some(vec![1]),
+            &FeedbackUploadArtifacts {
+                attachment_paths: vec![extra_path.clone()],
+                attachments: Vec::new(),
+                logs_override: Some(vec![1]),
+            },
         );
 
         assert_eq!(
@@ -731,7 +761,14 @@ mod tests {
         let attachments_without_diagnostics = CodexFeedback::new()
             .snapshot(None)
             .with_feedback_diagnostics(FeedbackDiagnostics::new(vec![]))
-            .feedback_attachments(true, &[], Some(vec![1]));
+            .feedback_attachments(
+                true,
+                &FeedbackUploadArtifacts {
+                    attachment_paths: Vec::new(),
+                    attachments: Vec::new(),
+                    logs_override: Some(vec![1]),
+                },
+            );
 
         assert_eq!(
             attachments_without_diagnostics

@@ -3717,10 +3717,18 @@ impl App {
                 category,
                 include_logs,
             } => {
-                self.chat_widget.open_feedback_note(category, include_logs);
+                self.chat_widget.open_feedback_note(
+                    category,
+                    include_logs,
+                    app_server.request_handle(),
+                );
             }
             AppEvent::OpenFeedbackConsent { category } => {
-                self.chat_widget.open_feedback_consent(category);
+                let rollout_attachment_name = self
+                    .current_displayed_thread_id()
+                    .map(codex_core::feedback_rollout_attachment_filename);
+                self.chat_widget
+                    .open_feedback_consent(category, rollout_attachment_name);
             }
             AppEvent::LaunchExternalEditor => {
                 if self.chat_widget.external_editor_state() == ExternalEditorState::Active {

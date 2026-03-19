@@ -50,6 +50,7 @@ pub(crate) struct FeedbackNoteView {
     category: FeedbackCategory,
     snapshot: codex_feedback::FeedbackSnapshot,
     rollout_path: Option<PathBuf>,
+    rollout_attachment: Option<codex_core::FeedbackRolloutAttachment>,
     app_event_tx: AppEventSender,
     include_logs: bool,
     feedback_audience: FeedbackAudience,
@@ -65,6 +66,7 @@ impl FeedbackNoteView {
         category: FeedbackCategory,
         snapshot: codex_feedback::FeedbackSnapshot,
         rollout_path: Option<PathBuf>,
+        rollout_attachment: Option<codex_core::FeedbackRolloutAttachment>,
         app_event_tx: AppEventSender,
         include_logs: bool,
         feedback_audience: FeedbackAudience,
@@ -73,6 +75,7 @@ impl FeedbackNoteView {
             category,
             snapshot,
             rollout_path,
+            rollout_attachment,
             app_event_tx,
             include_logs,
             feedback_audience,
@@ -94,7 +97,23 @@ impl FeedbackNoteView {
         } else {
             Vec::new()
         };
+        let attachments = if self.include_logs {
+            self.rollout_attachment
+                .iter()
+                .map(|attachment| codex_feedback::FeedbackAttachment {
+                    filename: attachment.filename.clone(),
+                    contents: attachment.contents.clone(),
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let classification = feedback_classification(self.category);
+        let upload_artifacts = codex_feedback::FeedbackUploadArtifacts {
+            attachment_paths,
+            attachments,
+            logs_override: None,
+        };
 
         let mut thread_id = self.snapshot.thread_id.clone();
 
@@ -102,9 +121,8 @@ impl FeedbackNoteView {
             classification,
             reason_opt,
             self.include_logs,
-            &attachment_paths,
+            &upload_artifacts,
             Some(SessionSource::Cli),
-            /*logs_override*/ None,
         );
 
         match result {
@@ -502,6 +520,7 @@ pub(crate) fn feedback_upload_consent_params(
     app_event_tx: AppEventSender,
     category: FeedbackCategory,
     rollout_path: Option<std::path::PathBuf>,
+    rollout_attachment_name: Option<String>,
     feedback_diagnostics: &FeedbackDiagnostics,
 ) -> super::SelectionViewParams {
     use super::popup_consts::standard_popup_hint_line;
@@ -534,10 +553,12 @@ pub(crate) fn feedback_upload_consent_params(
         Line::from("The following files will be sent:".dim()).into(),
         Line::from(vec!["  • ".into(), "codex-logs.log".into()]).into(),
     ];
-    if let Some(path) = rollout_path.as_deref()
-        && let Some(name) = path.file_name().map(|s| s.to_string_lossy().to_string())
-    {
-        header_lines.push(Line::from(vec!["  • ".into(), name.into()]).into());
+    let rollout_attachment_name = rollout_path
+        .as_deref()
+        .and_then(|path| path.file_name().map(|s| s.to_string_lossy().to_string()))
+        .or(rollout_attachment_name);
+    if let Some(rollout_attachment_name) = rollout_attachment_name {
+        header_lines.push(Line::from(vec!["  • ".into(), rollout_attachment_name.into()]).into());
     }
     if !feedback_diagnostics.is_empty() {
         header_lines.push(
@@ -633,6 +654,7 @@ mod tests {
             category,
             snapshot,
             None,
+            None,
             tx,
             true,
             FeedbackAudience::External,
@@ -695,6 +717,7 @@ mod tests {
         let view = FeedbackNoteView::new(
             FeedbackCategory::Bug,
             snapshot,
+            None,
             None,
             tx,
             false,

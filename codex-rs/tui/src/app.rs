@@ -1395,6 +1395,24 @@ impl App {
         self.active_thread_id.or(self.chat_widget.thread_id())
     }
 
+    async fn current_feedback_rollout_attachment(
+        &self,
+    ) -> Option<codex_core::FeedbackRolloutAttachment> {
+        let thread_id = self.current_displayed_thread_id()?;
+        let thread = self.server.get_thread(thread_id).await.ok()?;
+        match thread.feedback_rollout_attachment().await {
+            Ok(attachment) => attachment,
+            Err(err) => {
+                tracing::warn!(
+                    thread_id = %thread_id,
+                    error = %err,
+                    "failed to build in-memory feedback rollout attachment"
+                );
+                None
+            }
+        }
+    }
+
     /// Mirrors the visible thread into the contextual footer row.
     ///
     /// The footer sometimes shows ambient context instead of an instructional hint. In multi-agent
@@ -2812,10 +2830,20 @@ impl App {
                 category,
                 include_logs,
             } => {
-                self.chat_widget.open_feedback_note(category, include_logs);
+                let rollout_attachment = if include_logs {
+                    self.current_feedback_rollout_attachment().await
+                } else {
+                    None
+                };
+                self.chat_widget
+                    .open_feedback_note(category, include_logs, rollout_attachment);
             }
             AppEvent::OpenFeedbackConsent { category } => {
-                self.chat_widget.open_feedback_consent(category);
+                let rollout_attachment_name = self
+                    .current_displayed_thread_id()
+                    .map(codex_core::feedback_rollout_attachment_filename);
+                self.chat_widget
+                    .open_feedback_consent(category, rollout_attachment_name);
             }
             AppEvent::LaunchExternalEditor => {
                 if self.chat_widget.external_editor_state() == ExternalEditorState::Active {

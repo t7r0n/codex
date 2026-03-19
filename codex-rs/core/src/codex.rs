@@ -271,6 +271,7 @@ use crate::protocol::TurnDiffEvent;
 use crate::protocol::WarningEvent;
 use crate::rollout::RolloutRecorder;
 use crate::rollout::RolloutRecorderParams;
+use crate::rollout::build_ephemeral_rollout_buffer;
 use crate::rollout::map_session_init_error;
 use crate::rollout::metadata;
 use crate::rollout::policy::EventPersistenceMode;
@@ -1464,6 +1465,12 @@ impl Session {
         // - initialize RolloutRecorder with new or resumed session info
         // - perform default shell discovery
         // - load history metadata (skipped for subagents)
+        let ephemeral_rollout = if config.ephemeral {
+            build_ephemeral_rollout_buffer(config.as_ref(), &rollout_params)?
+        } else {
+            None
+        };
+
         let rollout_fut = async {
             if config.ephemeral {
                 Ok::<_, anyhow::Error>((None, None))
@@ -1796,6 +1803,7 @@ impl Session {
             ),
             hooks,
             rollout: Mutex::new(rollout_recorder),
+            ephemeral_rollout: Mutex::new(ephemeral_rollout),
             user_shell: Arc::new(default_shell),
             shell_snapshot_tx,
             show_raw_agent_reasoning: config.show_raw_agent_reasoning,
@@ -3560,6 +3568,14 @@ impl Session {
             && let Err(e) = rec.record_items(items).await
         {
             error!("failed to record rollout items: {e:#}");
+            return;
+        }
+
+        let mut ephemeral_rollout = self.services.ephemeral_rollout.lock().await;
+        if let Some(ephemeral_rollout) = ephemeral_rollout.as_mut()
+            && let Err(e) = ephemeral_rollout.record_items(items)
+        {
+            error!("failed to record in-memory rollout items: {e:#}");
         }
     }
 

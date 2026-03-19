@@ -7045,21 +7045,60 @@ impl CodexMessageProcessor {
         } else {
             None
         };
+        let has_persisted_rollout_attachment = validated_rollout_path.is_some();
         let mut attachment_paths = validated_rollout_path.into_iter().collect::<Vec<_>>();
         if let Some(extra_log_files) = extra_log_files {
             attachment_paths.extend(extra_log_files);
         }
+        let inline_attachments = if include_logs && !has_persisted_rollout_attachment {
+            match conversation_id {
+                Some(conversation_id) => {
+                    match self.thread_manager.get_thread(conversation_id).await {
+                        Ok(thread) => match thread.feedback_rollout_attachment().await {
+                            Ok(Some(attachment)) => vec![codex_feedback::FeedbackAttachment {
+                                filename: attachment.filename,
+                                contents: attachment.contents,
+                            }],
+                            Ok(None) => Vec::new(),
+                            Err(err) => {
+                                tracing::warn!(
+                                    thread_id = %conversation_id,
+                                    error = %err,
+                                    "failed to build in-memory rollout attachment for feedback upload"
+                                );
+                                Vec::new()
+                            }
+                        },
+                        Err(err) => {
+                            tracing::warn!(
+                                thread_id = %conversation_id,
+                                error = %err,
+                                "failed to load live thread for in-memory feedback rollout attachment"
+                            );
+                            Vec::new()
+                        }
+                    }
+                }
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
 
         let session_source = self.thread_manager.session_source();
 
         let upload_result = tokio::task::spawn_blocking(move || {
+            let upload_artifacts = codex_feedback::FeedbackUploadArtifacts {
+                attachment_paths,
+                attachments: inline_attachments,
+                logs_override: None,
+            };
             snapshot.upload_feedback(
                 &classification,
                 reason.as_deref(),
                 include_logs,
-                &attachment_paths,
+                &upload_artifacts,
                 Some(session_source),
-                /*logs_override*/ None,
             )
         })
         .await;
