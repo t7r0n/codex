@@ -225,10 +225,15 @@ impl NetworkProxySpec {
             constraints.dangerously_allow_all_unix_sockets =
                 Some(dangerously_allow_all_unix_sockets);
         }
-        let managed_allowed_domains = if hard_deny_allowlist_misses {
-            Some(requirements.allowed_domains())
-        } else if requirements.domains.is_some() {
-            Some(requirements.allowed_domains())
+        let managed_allowed_domains = if hard_deny_allowlist_misses || requirements.domains.is_some()
+        {
+            Some(
+                requirements
+                    .domains
+                    .as_ref()
+                    .map(codex_config::NetworkDomainPermissionsToml::allowed_domains)
+                    .unwrap_or_default(),
+            )
         } else {
             None
         };
@@ -236,27 +241,39 @@ impl NetworkProxySpec {
             // Managed requirements seed the baseline allowlist. User additions
             // can extend that baseline unless managed-only mode pins the
             // effective allowlist to the managed set.
-            config.network.allowed_domains = if allowlist_expansion_enabled {
-                Self::merge_domain_lists(allowed_domains.clone(), &config.network.allowed_domains)
+            let allowed_domains = if allowlist_expansion_enabled {
+                Self::merge_domain_lists(allowed_domains, &config.network.allowed_domains())
             } else {
-                allowed_domains.clone()
+                allowed_domains
             };
+            config.network.set_allowed_domains(allowed_domains.clone());
             constraints.allowed_domains = Some(allowed_domains);
             constraints.allowlist_expansion_enabled = Some(allowlist_expansion_enabled);
         }
         if requirements.domains.is_some() {
-            let denied_domains = requirements.denied_domains();
-            config.network.denied_domains = if denylist_expansion_enabled {
-                Self::merge_domain_lists(denied_domains.clone(), &config.network.denied_domains)
+            let denied_domains = requirements
+                .domains
+                .as_ref()
+                .map(codex_config::NetworkDomainPermissionsToml::denied_domains)
+                .unwrap_or_default();
+            let denied_domains = if denylist_expansion_enabled {
+                Self::merge_domain_lists(denied_domains, &config.network.denied_domains())
             } else {
-                denied_domains.clone()
+                denied_domains
             };
+            config.network.set_denied_domains(denied_domains.clone());
             constraints.denied_domains = Some(denied_domains);
             constraints.denylist_expansion_enabled = Some(denylist_expansion_enabled);
         }
         if requirements.unix_sockets.is_some() {
-            let allow_unix_sockets = requirements.allow_unix_sockets();
-            config.network.allow_unix_sockets = allow_unix_sockets.clone();
+            let allow_unix_sockets = requirements
+                .unix_sockets
+                .as_ref()
+                .map(codex_config::NetworkUnixSocketPermissionsToml::allow_unix_sockets)
+                .unwrap_or_default();
+            config
+                .network
+                .set_allow_unix_sockets(allow_unix_sockets.clone());
             constraints.allow_unix_sockets = Some(allow_unix_sockets);
         }
         if let Some(allow_local_binding) = requirements.allow_local_binding {
@@ -303,37 +320,25 @@ impl NetworkProxySpec {
 
 fn apply_exec_policy_network_rules(config: &mut NetworkProxyConfig, exec_policy: &Policy) {
     let (allowed_domains, denied_domains) = exec_policy.compiled_network_domains();
-    upsert_network_domains(
-        &mut config.network.allowed_domains,
-        &mut config.network.denied_domains,
-        allowed_domains,
-    );
-    upsert_network_domains(
-        &mut config.network.denied_domains,
-        &mut config.network.allowed_domains,
-        denied_domains,
-    );
+    upsert_network_domains(config, allowed_domains, /*allow*/ true);
+    upsert_network_domains(config, denied_domains, /*allow*/ false);
 }
 
-fn upsert_network_domains(
-    target: &mut Vec<String>,
-    opposite: &mut Vec<String>,
-    hosts: Vec<String>,
-) {
+fn upsert_network_domains(config: &mut NetworkProxyConfig, hosts: Vec<String>, allow: bool) {
     let mut incoming = HashSet::new();
-    let mut deduped_hosts = Vec::new();
     for host in hosts {
         if incoming.insert(host.clone()) {
-            deduped_hosts.push(host);
+            config.network.upsert_domain_permission(
+                host,
+                if allow {
+                    codex_network_proxy::NetworkDomainPermission::Allow
+                } else {
+                    codex_network_proxy::NetworkDomainPermission::Deny
+                },
+                normalize_host,
+            );
         }
     }
-    if incoming.is_empty() {
-        return;
-    }
-
-    opposite.retain(|entry| !incoming.contains(&normalize_host(entry)));
-    target.retain(|entry| !incoming.contains(&normalize_host(entry)));
-    target.extend(deduped_hosts);
 }
 
 #[cfg(test)]

@@ -37,7 +37,9 @@ fn build_state_with_audit_metadata_threads_metadata_to_state() {
 #[test]
 fn requirements_allowed_domains_are_a_baseline_for_user_allowlist() {
     let mut config = NetworkProxyConfig::default();
-    config.network.allowed_domains = vec!["api.example.com".to_string()];
+    config
+        .network
+        .set_allowed_domains(vec!["api.example.com".to_string()]);
     let requirements = NetworkConstraints {
         domains: Some(domain_permissions([(
             "*.example.com",
@@ -54,7 +56,7 @@ fn requirements_allowed_domains_are_a_baseline_for_user_allowlist() {
     .expect("config should stay within the managed allowlist");
 
     assert_eq!(
-        spec.config.network.allowed_domains,
+        spec.config.network.allowed_domains(),
         vec!["*.example.com".to_string(), "api.example.com".to_string()]
     );
     assert_eq!(
@@ -67,8 +69,10 @@ fn requirements_allowed_domains_are_a_baseline_for_user_allowlist() {
 #[test]
 fn danger_full_access_keeps_managed_allowlist_and_denylist_fixed() {
     let mut config = NetworkProxyConfig::default();
-    config.network.allowed_domains = vec!["evil.com".to_string()];
-    config.network.denied_domains = vec!["more-blocked.example.com".to_string()];
+    config.network.set_allowed_domains(vec!["evil.com".to_string()]);
+    config
+        .network
+        .set_denied_domains(vec!["more-blocked.example.com".to_string()]);
     let requirements = NetworkConstraints {
         domains: Some(domain_permissions([
             ("*.example.com", NetworkDomainPermissionToml::Allow),
@@ -85,11 +89,11 @@ fn danger_full_access_keeps_managed_allowlist_and_denylist_fixed() {
     .expect("yolo mode should pin the effective policy to the managed baseline");
 
     assert_eq!(
-        spec.config.network.allowed_domains,
+        spec.config.network.allowed_domains(),
         vec!["*.example.com".to_string()]
     );
     assert_eq!(
-        spec.config.network.denied_domains,
+        spec.config.network.denied_domains(),
         vec!["blocked.example.com".to_string()]
     );
     assert_eq!(spec.constraints.allowlist_expansion_enabled, Some(false));
@@ -99,7 +103,9 @@ fn danger_full_access_keeps_managed_allowlist_and_denylist_fixed() {
 #[test]
 fn managed_allowed_domains_only_disables_default_mode_allowlist_expansion() {
     let mut config = NetworkProxyConfig::default();
-    config.network.allowed_domains = vec!["api.example.com".to_string()];
+    config
+        .network
+        .set_allowed_domains(vec!["api.example.com".to_string()]);
     let requirements = NetworkConstraints {
         domains: Some(domain_permissions([(
             "*.example.com",
@@ -117,7 +123,7 @@ fn managed_allowed_domains_only_disables_default_mode_allowlist_expansion() {
     .expect("managed baseline should still load");
 
     assert_eq!(
-        spec.config.network.allowed_domains,
+        spec.config.network.allowed_domains(),
         vec!["*.example.com".to_string()]
     );
     assert_eq!(spec.constraints.allowlist_expansion_enabled, Some(false));
@@ -126,7 +132,9 @@ fn managed_allowed_domains_only_disables_default_mode_allowlist_expansion() {
 #[test]
 fn managed_allowed_domains_only_ignores_user_allowlist_and_hard_denies_misses() {
     let mut config = NetworkProxyConfig::default();
-    config.network.allowed_domains = vec!["api.example.com".to_string()];
+    config
+        .network
+        .set_allowed_domains(vec!["api.example.com".to_string()]);
     let requirements = NetworkConstraints {
         domains: Some(domain_permissions([(
             "managed.example.com",
@@ -144,7 +152,7 @@ fn managed_allowed_domains_only_ignores_user_allowlist_and_hard_denies_misses() 
     .expect("managed-only allowlist should still load");
 
     assert_eq!(
-        spec.config.network.allowed_domains,
+        spec.config.network.allowed_domains(),
         vec!["managed.example.com".to_string()]
     );
     assert_eq!(
@@ -158,7 +166,9 @@ fn managed_allowed_domains_only_ignores_user_allowlist_and_hard_denies_misses() 
 #[test]
 fn managed_allowed_domains_only_without_managed_allowlist_blocks_all_user_domains() {
     let mut config = NetworkProxyConfig::default();
-    config.network.allowed_domains = vec!["api.example.com".to_string()];
+    config
+        .network
+        .set_allowed_domains(vec!["api.example.com".to_string()]);
     let requirements = NetworkConstraints {
         managed_allowed_domains_only: Some(true),
         ..Default::default()
@@ -171,7 +181,7 @@ fn managed_allowed_domains_only_without_managed_allowlist_blocks_all_user_domain
     )
     .expect("managed-only mode should treat missing managed allowlist as empty");
 
-    assert!(spec.config.network.allowed_domains.is_empty());
+    assert!(spec.config.network.allowed_domains().is_empty());
     assert_eq!(spec.constraints.allowed_domains, Some(Vec::new()));
     assert_eq!(spec.constraints.allowlist_expansion_enabled, Some(false));
     assert!(spec.hard_deny_allowlist_misses);
@@ -180,7 +190,9 @@ fn managed_allowed_domains_only_without_managed_allowlist_blocks_all_user_domain
 #[test]
 fn managed_allowed_domains_only_blocks_all_user_domains_in_full_access_without_managed_list() {
     let mut config = NetworkProxyConfig::default();
-    config.network.allowed_domains = vec!["api.example.com".to_string()];
+    config
+        .network
+        .set_allowed_domains(vec!["api.example.com".to_string()]);
     let requirements = NetworkConstraints {
         managed_allowed_domains_only: Some(true),
         ..Default::default()
@@ -193,7 +205,7 @@ fn managed_allowed_domains_only_blocks_all_user_domains_in_full_access_without_m
     )
     .expect("managed-only mode should treat missing managed allowlist as empty");
 
-    assert!(spec.config.network.allowed_domains.is_empty());
+    assert!(spec.config.network.allowed_domains().is_empty());
     assert_eq!(spec.constraints.allowed_domains, Some(Vec::new()));
     assert_eq!(spec.constraints.allowlist_expansion_enabled, Some(false));
     assert!(spec.hard_deny_allowlist_misses);
@@ -202,7 +214,9 @@ fn managed_allowed_domains_only_blocks_all_user_domains_in_full_access_without_m
 #[test]
 fn requirements_denied_domains_are_a_baseline_for_default_mode() {
     let mut config = NetworkProxyConfig::default();
-    config.network.denied_domains = vec!["blocked.example.com".to_string()];
+    config
+        .network
+        .set_denied_domains(vec!["blocked.example.com".to_string()]);
     let requirements = NetworkConstraints {
         domains: Some(domain_permissions([(
             "managed-blocked.example.com",
@@ -219,7 +233,7 @@ fn requirements_denied_domains_are_a_baseline_for_default_mode() {
     .expect("default mode should merge managed and user deny entries");
 
     assert_eq!(
-        spec.config.network.denied_domains,
+        spec.config.network.denied_domains(),
         vec![
             "managed-blocked.example.com".to_string(),
             "blocked.example.com".to_string()
